@@ -556,11 +556,12 @@ let rec parse_pure_spec_clause = function%parser
 | [ (l, Kwd "safety_proof"); (_, Kwd "{"); parse_stmts as ss; (l', Kwd "}") ] ->
   PrototypeImplementationProofClause (l, ss, l')
 and parse_spec_clause = function%parser
-  [ [%let c = peek_in_ghost_range @@ function%parser
-    [ parse_pure_spec_clause as c; (_, Kwd "@*/") ] -> c ] ] -> c
-| [ parse_pure_spec_clause as c ] -> c
+  [ [%let cs = peek_in_ghost_range @@ function%parser
+    [ parse_pure_spec_clause as c; [%let cs = rep parse_pure_spec_clause]; (_, Kwd "@*/") ] -> c::cs ] ] -> cs
+| [ parse_pure_spec_clause as c ] -> [c]
 and parse_spec_clauses l k = function%parser
-  [ [%let cs = rep parse_spec_clause ] ] ->
+  [ [%let css = rep parse_spec_clause ] ] ->
+  let cs = List.flatten css in
   let nonghost_callers_only, cs =
     match cs with
       NonghostCallersOnlyClause::cs -> true, cs
@@ -926,6 +927,18 @@ and parse_ghost_decl = function%parser
 | [ (l, Kwd "abstract_type"); (_, Ident tn); (_, Kwd ";") ] -> [AbstractTypeDecl (l, tn)]
 | [ (l, Kwd "type_pred_decl"); (_, Kwd "<"); (_, Kwd "Self"); (_, Kwd ">"); (_, Kwd "."); (_, Ident predName); (_, Kwd ":"); parse_type as te; (_, Kwd ";") ] ->
   [TypePredDecl (l, te, "Self", predName)]
+| [ (l, Ident "type_proj_def");
+    [%let tparams = function%parser
+       [ (_, Kwd "for"); parse_type_params as tparams ] -> tparams
+     | [ ] -> []
+    ];
+    parse_type as lhs; (_, Kwd "="); parse_type as rhs; (_, Kwd ";")
+  ] ->
+  begin match lhs with
+    ProjectionTypeExpr (_, self_te, trait_name, trait_args, assoc_name) ->
+      [TypeProjDef (l, tparams, self_te, trait_name, trait_args, assoc_name, rhs)]
+  | _ -> static_error l "Expected a trait projection type `<T as Trait<...>>::Assoc`" None
+  end
 | [ (l, Kwd "type_pred_def");
     [%let tparams = function%parser
        [ (_, Kwd "for"); parse_type_params as tparams ] -> tparams
@@ -990,6 +1003,9 @@ let rec string_of_type_expr = function
   IdentTypeExpr (_, None, x) -> x
 | ConstructedTypeExpr (_, x, targs) -> Printf.sprintf "%s<%s>" x (String.concat ", " (List.map string_of_type_expr targs))
 | ManifestTypeExpr (_, tp) -> Verifast0.rust_string_of_type tp
+| SliceTypeExpr (_, tp) -> Printf.sprintf "[%s]" (string_of_type_expr tp)
+| StaticArrayTypeExpr (_, tp, n) -> Printf.sprintf "[%s; %s]" (string_of_type_expr tp) (string_of_type_expr n)
+| RustRefTypeExpr (_, lft, m, tp) -> Printf.sprintf "&%s %s%s" (string_of_type_expr lft) (match m with Shared -> "" | Mutable -> "mut ") (string_of_type_expr tp)
 | tp -> static_error (type_expr_loc tp) "This form of type is not supported here" None
 
 let own_pred_decls_for_enum l en ctors tparams =
@@ -1019,7 +1035,11 @@ let own_pred_decls_for_enum l en ctors tparams =
 let parse_decls parse_rsspec_file =
 let rec parse_impl_rest l tparams = function%parser
   [
-    parse_type as tp;
+    [%let raw_ptr_impl_opt = function%parser
+      [ (lx, Kwd "*"); [%let m = function%parser [ (_, Kwd "mut") ] -> "mut" | [ (_, Kwd "const") ] -> "const"]; parse_type as inner ] -> Some (lx, Printf.sprintf "<impl *%s %s>" m (string_of_type_expr inner))
+    | [ ] -> None
+    ];
+    [%let tp_opt = match raw_ptr_impl_opt with Some _ -> (fun _ -> None) | None -> (function%parser [ parse_type as tp ] -> Some tp)];
     [%let forClause = function%parser
       [ (_, Kwd "for"); parse_type as tp ] -> Some tp
     | [ ] -> None
@@ -1029,11 +1049,13 @@ let rec parse_impl_rest l tparams = function%parser
     (_, Kwd "}")
   ] ->
   let (lx, x, targs) =
-    match tp with
-    | IdentTypeExpr (lx, None, x) -> (lx, x, [])
-    | ManifestTypeExpr (lx, tp) -> (lx, Printf.sprintf "<impl %s>" (Verifast0.rust_string_of_type tp), [])
-    | ConstructedTypeExpr (lx, x, targs) -> (lx, x, targs)
-    | _ -> static_error (type_expr_loc tp) "This form of type is not supported here" None
+    match raw_ptr_impl_opt, tp_opt with
+    | Some (lx, raw_name), _ -> (lx, raw_name, [])
+    | None, Some (IdentTypeExpr (lx, None, x)) -> (lx, x, [])
+    | None, Some (ManifestTypeExpr (lx, tp)) -> (lx, Printf.sprintf "<impl %s>" (Verifast0.rust_string_of_type tp), [])
+    | None, Some (ConstructedTypeExpr (lx, x, targs)) -> (lx, x, targs)
+    | None, Some tp -> static_error (type_expr_loc tp) "This form of type is not supported here" None
+    | None, None -> assert false
   in
   let tpText =
     if String.index_opt x ':' = None then
@@ -1077,13 +1099,12 @@ and parse_decl = function%parser
      | [ [%let ds = parse_impl_rest l tparams ] ] -> ds
     ]
   ] -> ds
-| [ (l, Kwd "trait"); (lx, Ident x); parse_type_params as tparams; (_, Kwd "{");
+| [ (l, Kwd "trait"); (lx, Ident x); parse_type_params_with_bounds as tparams; (_, Kwd "{");
     [%let ds = rep parse_decl];
     (_, Kwd "}")
   ] ->
   let prefix = x ^ "::" in
   let ds = ds |> List.flatten |> List.map (prefix_decl_name l prefix) in
-  let tparams = tparams_with_default_bounds_exprs tparams in
   let ds = List.map (decl_add_type_params l (("Self", {sized=false})::tparams)) ds in
   ds
 | [ (l, Kwd "mod"); (lx, Ident x); (_, Kwd "{");

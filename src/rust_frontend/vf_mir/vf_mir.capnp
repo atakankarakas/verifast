@@ -418,11 +418,21 @@ struct Clause {
         projectionTerm @0: AliasTerm;
         term @1: Term; # G
     }
+    struct ConstArgHasType { # const parameter C has type T
+        const @0: TyConst;
+        ty @1: Ty;
+    }
+    struct TypeOutlives { # T : 'a
+        ty @0: Ty;
+        region @1: Region;
+    }
     union {
         outlives @0: Outlives;
         trait @2: Trait;
         projection @3: Projection;
         ignored @1: Void; # A clause that we are ignoring for now
+        constArgHasType @4: ConstArgHasType;
+        typeOutlives @5: TypeOutlives;
     }
 }
 
@@ -451,11 +461,15 @@ struct PlaceElem {
         name @1: Option(Symbol);
         ty @2: Ty;
     }
+    struct IndexData {
+        local @0: LocalDeclId;
+        elemTy @1: Ty;
+    }
     union {
         deref @0: Void;
         field @1: FieldData;
         boxAsNonNull @7: Ty; # The MIR pattern `X.0: std::ptr::Unique<T>` when X is a Box<T>. The Ty is T. Always appears as part of an RValue::Cast(CastKind::BoxDerefTransmute, Operand::Copy(local.BoxAsNonNull)), which we encode as CastKind.transmute (https://github.com/rust-lang/rust/blob/18491d5be00eb3ed2f1ccee2ac5b792694f2a7a0/compiler/rustc_mir_transform/src/elaborate_box_derefs.rs#L71)
-        index @3: Void;
+        index @3: IndexData;
         constantIndex @4: Void;
         subslice @5: Void;
         downcast @2: UInt32;
@@ -643,6 +657,14 @@ struct Rvalue {
                 ge @14: Void;
                 gt @15: Void;
                 offset @16: Void;
+                addUnchecked @17: Void;
+                subUnchecked @18: Void;
+                mulUnchecked @19: Void;
+                shlUnchecked @20: Void;
+                shrUnchecked @21: Void;
+                addWithOverflow @22: Void;
+                subWithOverflow @23: Void;
+                mulWithOverflow @24: Void;
             }
         }
         operator @0: BinOp;
@@ -888,6 +910,10 @@ struct Trait {
 
     name @0: Text;
     requiredFns @1: IndList(RequiredFn);
+    # Associated types with a Sized bound and no generics of their own.
+    # Empty if the trait has generic parameters other than Self.
+    sizedAssocTypes @2: List(Text);
+    isPublic @3: Bool;
 }
 
 struct TyAlias {
@@ -900,6 +926,7 @@ struct TyAlias {
 struct TraitImplItem {
     name @0: Text;
     defId @1: Text;
+    assocTy @2: Option(Ty);
 }
 
 struct TraitImpl {

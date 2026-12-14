@@ -677,7 +677,26 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
         ctxt#mk_eq app (width_size_term ptr_width)
     in
     ctxt#end_formal;
-    ctxt#assume_forall "sizeof_pointer" [app] [type_info_type_node] rel
+    ctxt#assume_forall "sizeof_pointer" [app] [type_info_type_node] rel;
+    (* Arrays: sizeof([T; N]) == N * sizeof(T) and alignof([T; N]) == alignof(T). Needed when the
+       array type reaches sizeof/alignof through a type parameter (e.g. a lemma instantiated with
+       `Chunk := [T; N]`), where the structural evaluation of StaticArrayType does not apply.
+       Stated for all n: `array_typeid(t, n)` with n < 0 is not the typeid of any Rust type, and
+       no other axiom constrains sizeof/alignof of such a term. *)
+    ctxt#begin_formal;
+    let t = ctxt#mk_bound 0 type_info_type_node in
+    let n = ctxt#mk_bound 1 ctxt#type_int in
+    let app = mk_sizeof (mk_array_typeid t n) in
+    let rel = ctxt#mk_eq app (ctxt#mk_mul n (mk_sizeof t)) in
+    ctxt#end_formal;
+    ctxt#assume_forall "sizeof_array" [app] [type_info_type_node; ctxt#type_int] rel;
+    ctxt#begin_formal;
+    let t = ctxt#mk_bound 0 type_info_type_node in
+    let n = ctxt#mk_bound 1 ctxt#type_int in
+    let app = mk_alignof (mk_array_typeid t n) in
+    let rel = ctxt#mk_eq app (mk_alignof t) in
+    ctxt#end_formal;
+    ctxt#assume_forall "alignof_array" [app] [type_info_type_node; ctxt#type_int] rel
 
   let union_size_partial umap l un =
     match try_assoc un umap with
@@ -1991,35 +2010,137 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
     @ List.map (fun (cn, (l, _, _, _, _, _, _, tparams)) -> (cn, (l, List.length tparams))) interfmap1
     @ List.map (fun (cn, InterfaceInfo (l, _, _, _, _, tparams)) -> (cn, (l, List.length tparams))) interfmap0
 
-  let rec instantiate_type tpenv t =
+  let typeprojdefs : (string list * type_ * string * type_ list * string * type_) list ref = ref []
+
+  let rec match_proj_type tparams tpenv pat t =
+    let rec deref t =
+      match t with
+        InferredType (_, {contents = EqConstraint t'}) -> deref t'
+      | _ -> t
+    in
+    let t = deref t in
+    match pat, t with
+      GhostTypeParam x, _ when List.mem x tparams ->
+      begin match List.assoc_opt x tpenv with
+        Some t' -> if deref t' = t then Some tpenv else None
+      | None -> Some ((x, t) :: tpenv)
+      end
+    | StructType (s1, ts1), StructType (s2, ts2) when s1 = s2 && List.length ts1 = List.length ts2 ->
+      match_proj_types tparams tpenv ts1 ts2
+    | InductiveType (s1, ts1), InductiveType (s2, ts2) when s1 = s2 && List.length ts1 = List.length ts2 ->
+      match_proj_types tparams tpenv ts1 ts2
+    | RustRefType (l1, m1, a1), RustRefType (l2, m2, a2) when m1 = m2 ->
+      begin match l1 with
+        StaticLifetime -> match_proj_type tparams tpenv a1 a2
+      | GhostTypeParam x when List.mem x tparams ->
+        begin match match_proj_type tparams tpenv l1 l2 with
+          Some tpenv -> match_proj_type tparams tpenv a1 a2
+        | None -> None
+        end
+      | _ -> match_proj_type tparams tpenv a1 a2
+      end
+    | PtrType a1, PtrType a2 -> match_proj_type tparams tpenv a1 a2
+    | Slice a1, Slice a2 -> match_proj_type tparams tpenv a1 a2
+    | StaticArrayType (a1, n1), StaticArrayType (a2, n2) ->
+      begin match match_proj_type tparams tpenv a1 a2 with
+        Some tpenv -> match_proj_type tparams tpenv n1 n2
+      | None -> None
+      end
+    | ProjectionType (b1, tr1, as1, an1), ProjectionType (b2, tr2, as2, an2) when tr1 = tr2 && an1 = an2 && List.length as1 = List.length as2 ->
+      begin match match_proj_type tparams tpenv b1 b2 with
+        Some tpenv -> match_proj_types tparams tpenv as1 as2
+      | None -> None
+      end
+    | a, b -> if a = b then Some tpenv else None
+  and match_proj_types tparams tpenv ps ts =
+    match ps, ts with
+      [], [] -> Some tpenv
+    | p::ps, t::ts ->
+      begin match match_proj_type tparams tpenv p t with
+        Some tpenv -> match_proj_types tparams tpenv ps ts
+      | None -> None
+      end
+    | _ -> None
+
+  let rec normalize_projection_type fuel t traitName traitArgs assocTypeName =
+    if fuel <= 0 then ProjectionType (t, traitName, traitArgs, assocTypeName)
+    else
+    let rec find_match = function
+      [] -> None
+    | (tparams, pat_self, tr, pat_targs, assoc, rhs) :: rest ->
+      if tr = traitName && assoc = assocTypeName && List.length pat_targs = List.length traitArgs then
+        match match_proj_type tparams [] pat_self t with
+          Some tpenv ->
+          begin match match_proj_types tparams tpenv pat_targs traitArgs with
+            Some tpenv when List.for_all (fun x -> List.mem_assoc x tpenv) tparams -> Some (tpenv, rhs)
+          | _ -> find_match rest
+          end
+        | None -> find_match rest
+      else find_match rest
+    in
+    match find_match !typeprojdefs with
+      Some (tpenv, rhs) -> instantiate_type_core (fuel - 1) tpenv rhs
+    | None -> ProjectionType (t, traitName, traitArgs, assocTypeName)
+
+  and instantiate_type tpenv t = instantiate_type_core 32 tpenv t
+  and instantiate_type_core fuel tpenv t =
     if tpenv = [] then t else
     match t with
       RealTypeParam x | GhostTypeParam x | BoundedGhostTypeParam (x, _) -> (try List.assoc x tpenv  with _ -> failwith 
         (Printf.sprintf "not found! looking for %s in env %s" x (String.concat ", " (List.map (fun (a,b) -> a ^ "->" ^ (string_of_type b)) tpenv))))
-    | PtrType t -> PtrType (instantiate_type tpenv t)
-    | RustRefType (lft, kind, t) -> RustRefType (instantiate_type tpenv lft, kind, instantiate_type tpenv t)
-    | InductiveType (i, targs) -> InductiveType (i, List.map (instantiate_type tpenv) targs)
-    | PredType ([], pts, inputParamCount, inductiveness) -> PredType ([], List.map (instantiate_type tpenv) pts, inputParamCount, inductiveness)
-    | PureFuncType (t1, t2) -> PureFuncType (instantiate_type tpenv t1, instantiate_type tpenv t2)
+    | PtrType t -> PtrType (instantiate_type_core fuel tpenv t)
+    | RustRefType (lft, kind, t) -> RustRefType (instantiate_type_core fuel tpenv lft, kind, instantiate_type_core fuel tpenv t)
+    | InductiveType (i, targs) -> InductiveType (i, List.map (instantiate_type_core fuel tpenv) targs)
+    | PredType ([], pts, inputParamCount, inductiveness) -> PredType ([], List.map (instantiate_type_core fuel tpenv) pts, inputParamCount, inductiveness)
+    | PureFuncType (t1, t2) -> PureFuncType (instantiate_type_core fuel tpenv t1, instantiate_type_core fuel tpenv t2)
     | InferredType (_, t) ->
       begin match !t with
-      | EqConstraint t -> instantiate_type tpenv t
+      | EqConstraint t -> instantiate_type_core fuel tpenv t
       | _ -> assert false
       end
-    | ArrayType t -> ArrayType (instantiate_type tpenv t)
-    | StaticArrayType (t, n) -> StaticArrayType (instantiate_type tpenv t, instantiate_type tpenv n)
-    | StructType (sn, targs) -> StructType (sn, List.map (instantiate_type tpenv) targs)
-    | InlineFuncType rt -> InlineFuncType (instantiate_type tpenv rt)
+    | ArrayType t -> ArrayType (instantiate_type_core fuel tpenv t)
+    | StaticArrayType (t, n) -> StaticArrayType (instantiate_type_core fuel tpenv t, instantiate_type_core fuel tpenv n)
+    | StructType (sn, targs) -> StructType (sn, List.map (instantiate_type_core fuel tpenv) targs)
+    | InlineFuncType rt -> InlineFuncType (instantiate_type_core fuel tpenv rt)
     | ProjectionType (t, traitName, traitArgs, assocTypeName) ->
-      let t = instantiate_type tpenv t in
-      let traitArgs = List.map (instantiate_type tpenv) traitArgs in
+      let t = instantiate_type_core fuel tpenv t in
+      let traitArgs = List.map (instantiate_type_core fuel tpenv) traitArgs in
       begin match t with
         BoundedGhostTypeParam (x, {eqs}) ->
         begin match try_assoc (traitName, traitArgs, assocTypeName) eqs with
           Some t -> t
-        | None -> ProjectionType (t, traitName, traitArgs, assocTypeName)
+        | None ->
+          let rec eq_up_to_lfts t1 t2 =
+            let rec deref t =
+              match t with
+                InferredType (_, {contents = EqConstraint t'}) -> deref t'
+              | _ -> t
+            in
+            match deref t1, deref t2 with
+              RustRefType (_, m1, a1), RustRefType (_, m2, a2) -> m1 = m2 && eq_up_to_lfts a1 a2
+            | StructType (s1, ts1), StructType (s2, ts2) -> s1 = s2 && List.length ts1 = List.length ts2 && List.for_all2 eq_up_to_lfts ts1 ts2
+            | InductiveType (s1, ts1), InductiveType (s2, ts2) -> s1 = s2 && List.length ts1 = List.length ts2 && List.for_all2 eq_up_to_lfts ts1 ts2
+            | PtrType a1, PtrType a2 -> eq_up_to_lfts a1 a2
+            | Slice a1, Slice a2 -> eq_up_to_lfts a1 a2
+            | StaticArrayType (a1, n1), StaticArrayType (a2, n2) -> eq_up_to_lfts a1 a2 && eq_up_to_lfts n1 n2
+            | ProjectionType (b1, tr1, as1, an1), ProjectionType (b2, tr2, as2, an2) ->
+                tr1 = tr2 && an1 = an2 && eq_up_to_lfts b1 b2 && List.length as1 = List.length as2 && List.for_all2 eq_up_to_lfts as1 as2
+            | a, b -> a = b
+          in
+          let found =
+            List.find_opt
+              (fun ((tr, tas, an), _) ->
+                tr = traitName && an = assocTypeName
+                && List.length tas = List.length traitArgs
+                && List.for_all2 eq_up_to_lfts tas traitArgs)
+              eqs
+          in
+          begin match found with
+            Some (_, t) -> t
+          | None -> normalize_projection_type fuel t traitName traitArgs assocTypeName
+          end
         end
-      | _ -> ProjectionType (t, traitName, traitArgs, assocTypeName)
+      | _ -> normalize_projection_type fuel t traitName traitArgs assocTypeName
       end
     | Slice t -> Slice (instantiate_type tpenv t)
     | _ -> t
@@ -2238,7 +2359,7 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
     | ProjectionTypeExpr (l, te, traitName, traitArgs, assocTypeName) ->
       let t = check te in
       let traitArgs = List.map check traitArgs in
-      ProjectionType (t, traitName, traitArgs, assocTypeName)
+      normalize_projection_type 32 t traitName traitArgs assocTypeName
     | InferredTypeExpr l ->
       let t = InferredType (object end, ref Unconstrained) in
       reportInferredType l t;
@@ -2473,6 +2594,15 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
     in
     iter [] structmap0 [] (List.rev structdeclmap)
 
+  let sized_projection_typeids =
+    (ps |> flatmap @@ fun (PackageDecl (_, pn, _, ds)) ->
+      ds |> flatmap @@ function
+        Func (_, Fixpoint, _, _, g, [], _, _, _, _, None, _, _) ->
+          [if pn = "" then g else pn ^ "::" ^ g]
+      | _ -> []) @
+    (purefuncmap0 |> flatmap @@ fun (g, (_, _, _, params, _)) ->
+      if params = [] && String.ends_with ~suffix:"_typeid" g then [g] else [])
+
   let struct_sizedness_map1 =
     let rec sizedness_of_type t: (bool, string) Either.t =
       match unfold_inferred_type t with
@@ -2491,7 +2621,10 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
       | BoundedGhostTypeParam (x, _) -> Right x
       | InferredType _ -> failwith "sizedness_of_type: called on unresolved inferred type"
       | ProjectionType (t, traitName, traitArgs, assocTypeName) ->
-        failwith "sizedness_of_type: TODO: projection types"
+        if List.mem (traitName ^ "::" ^ assocTypeName ^ "_typeid") sized_projection_typeids then
+          Left true
+        else
+          failwith "sizedness_of_type: TODO: projection types"
     and get_struct_sizedness sn =
       match try_assoc sn struct_sizedness_map1 with
         Some (l, state_ref) -> finish_struct_sizedness_checking l sn state_ref
@@ -2526,6 +2659,22 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
   
   let structmap = structmap1 @ structmap0
   let struct_sizedness_map = struct_sizedness_map1 @ struct_sizedness_map0
+
+  let () =
+    let collected =
+      ps |> flatmap @@ function PackageDecl (_, pn, ilist, ds) ->
+        ds |> flatmap @@ function
+          TypeProjDef (l, tparams, self_te, tr, targ_tes, assoc, rhs_te) ->
+          begin try
+            let pat_self = check_pure_type (pn, ilist) tparams Ghost self_te in
+            let pat_targs = List.map (check_pure_type (pn, ilist) tparams Ghost) targ_tes in
+            let rhs = check_pure_type (pn, ilist) tparams Ghost rhs_te in
+            [(tparams, pat_self, tr, pat_targs, assoc, rhs)]
+          with StaticError _ -> []
+          end
+        | _ -> []
+    in
+    typeprojdefs := collected
 
   let union_size = union_size_partial unionmap
 
@@ -3217,17 +3366,35 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
     | _ -> t
 
   let inferred_type_typeids = Hashtbl.create 100
+  let can_resolve_inferred_lifetime obj lft =
+    match lft with
+      StaticLifetime -> true
+    | GhostTypeParam tn | BoundedGhostTypeParam (tn, _) ->
+      begin match Hashtbl.find_opt inferred_type_typeids obj with
+        Some (_, has_tparam, _) -> has_tparam tn
+      | None -> true
+      end
+    | _ -> false
   let resolve_inferred_type obj state tp =
     state := EqConstraint tp;
     match Hashtbl.find_opt inferred_type_typeids obj with
       None -> ()
-    | Some (typeid_term, resolve_func) ->
+    | Some (typeid_term, _, resolve_func) ->
       resolve_func tp
 
   let rec compatible_pointees t t0 =
     match (normalize_pointee_type t, normalize_pointee_type t0) with
       (_, Void) -> true
     | (Void, _) -> true
+    | (RustRefType (lft1, mut1, t), RustRefType (lft2, mut2, t0)) when mut1 = mut2 ->
+      let lft1 = unfold_inferred_type lft1 in
+      let lft2 = unfold_inferred_type lft2 in
+      begin match lft1, lft2 with
+        (InferredType (obj, _), lft) when can_resolve_inferred_lifetime obj lft -> ignore @@ unify_relaxed lft1 lft2
+      | (lft, InferredType (obj, _)) when can_resolve_inferred_lifetime obj lft -> ignore @@ unify_relaxed lft1 lft2
+      | _ -> ()
+      end;
+      compatible_pointees t t0
     | ((PtrType t | RustRefType (_, _, t)), (PtrType t0 | RustRefType (_, _, t0))) -> compatible_pointees t t0
     | t, t0 -> unify_relaxed t t0
   
@@ -3257,7 +3424,9 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
       let lft1 = unfold_inferred_type lft1 in
       let lft2 = unfold_inferred_type lft2 in
       begin match lft1, lft2 with
-        (InferredType (_, _), StaticLifetime)|(StaticLifetime, InferredType (_, _)) ->
+        (InferredType (obj, _), lft) when can_resolve_inferred_lifetime obj lft ->
+          ignore @@ unify_relaxed lft1 lft2
+      | (lft, InferredType (obj, _)) when can_resolve_inferred_lifetime obj lft ->
         ignore @@ unify_relaxed lft1 lft2
       | _ -> ()
       end;
@@ -4100,25 +4269,23 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
               (rhs, rhs_type)
           | None ->
           match resolve Ghost (pn,ilist) lrhs rhs purefuncmap with
-            Some (rhs, (_, ctor_tparams, PredType ([], ctor_ps', inputParamCount, _), ctor_ps, _)) ->
+            Some (rhs, (_, ctor_tparams, ret_tp, ctor_ps, _)) ->
               if ctor_tparams <> [] then static_error l "The right-hand side predicate constructor has type parameters" None;
-              let pred_type = PredType ([], ctor_ps', inputParamCount, Inductiveness_Inductive) in
-              let rhs_type = List.fold_right (fun (_, pt) ctp -> PureFuncType (pt, ctp)) ctor_ps pred_type in
+              let rhs_type = List.fold_right (fun (_, pt) ctp -> PureFuncType (pt, ctp)) ctor_ps ret_tp in
               expect_type lrhs (Some true) rhs_type predType';
               (rhs, rhs_type)
           | None ->
             static_error l "No such predicate or predicate constructor" None
         else
           match resolve Ghost (pn,ilist) lrhs rhs purefuncmap with
-            Some (rhs, (_, ctor_tparams, PredType ([], ctor_ps', inputParamCount, Inductiveness_Inductive), ctor_ps, _)) ->
+            Some (rhs, (_, ctor_tparams, ret_tp, ctor_ps, _)) ->
               let tpenv = match zip ctor_tparams (List.map (fun x -> GhostTypeParam x) tparams) with
                   None -> static_error lrhs "Incorrect number of type arguments" None
                 | Some bs -> bs
               in
               let ctor_pts = instantiate_types tpenv (List.map snd ctor_ps) in
-              let ctor_pts' = instantiate_types tpenv ctor_ps' in
-              let pred_type = PredType ([], ctor_pts', inputParamCount, Inductiveness_Inductive) in
-              let rhs_type = List.fold_right (fun pt ctp -> PureFuncType (pt, ctp)) ctor_pts pred_type in
+              let ret_tp' = instantiate_type tpenv ret_tp in
+              let rhs_type = List.fold_right (fun pt ctp -> PureFuncType (pt, ctp)) ctor_pts ret_tp' in
               expect_type lrhs (Some true) rhs_type predType';
               (rhs, rhs_type)
           | None ->
@@ -4442,7 +4609,8 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
     | GhostTypeParam x -> None
     | BoundedGhostTypeParam (x, {sized}) -> if sized then Some true else None
     | InferredType _ -> None
-    | ProjectionType (t, traitName, traitArgs, assocTypeName) -> None
+    | ProjectionType (t, traitName, traitArgs, assocTypeName) ->
+      if List.mem (traitName ^ "::" ^ assocTypeName ^ "_typeid") sized_projection_typeids then Some true else None
     | _ -> failwith ("sizedness_of_type: unexpected type " ^ string_of_type t)
 
   let rec check_expr_core functypemap funcmap classmap interfmap (pn,ilist) tparams tenv (inAnnotation: bool option) e: (expr (* typechecked expression *) * type_ (* expression type *) * big_int option (* constant integer expression => value*)) =
@@ -4722,6 +4890,12 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
     | Operation (l, Not, [e]) -> 
       let w = checkcon e in
       (WOperation (l, Not, [w], boolt), boolt, None)
+    | Operation (l, (BitAnd|BitOr|BitXor as operator), [e1; e2]) when is_rust && (let (_, t1, _) = check e1 in unfold_inferred_type t1 = Bool) ->
+      (* In Rust, `&`, `|` and `^` also apply to `bool` operands, without short-circuiting. The operands of a MIR
+         binary operation are already evaluated, so these are the logical `&&`, `||` and `!=`. *)
+      let w1 = checkcon e1 in
+      let w2 = checkcon e2 in
+      (WOperation (l, (match operator with BitAnd -> And | BitOr -> Or | _ -> Neq), [w1; w2], boolt), boolt, None)
     | Operation (l, (BitAnd|BitOr|BitXor|Mod as operator), [e1; e2]) ->
       let (w1, w2, t) = promote l e1 e2 in
       begin match t with
@@ -4770,6 +4944,16 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
       let (w1, w2, t) = promote l e1 e2 in
       begin match t with PtrType _ -> static_error l "Operands should be arithmetic expressions, not pointer expressions" None | _ -> () end;
       (operation_expr funcmap l t operator w1 w2, t, None)
+    | Operation (l, (ShiftLeft | ShiftRight as op), [e1; e2]) when is_rust && inAnnotation <> Some true ->
+      (* Rust has no integer promotion: the result has the type of the left operand, and
+         the shift amount may have any integer type. *)
+      let (w1, t1, _) = check e1 in
+      let (w2, t2, _) = check e2 in
+      begin match t1, t2 with
+        Int (_, _), Int (_, _) -> ()
+      | _ -> static_error l "The operands of a shift must be integers" None
+      end;
+      (WOperation (l, op, [w1; w2], t1), t1, None)
     | Operation (l, (ShiftLeft | ShiftRight as op), [e1; e2]) ->
       let w1, t1 = perform_integral_promotion e1 in
       let w2, _ = perform_integral_promotion e2 in
@@ -4907,7 +5091,7 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
       in
       (CastExpr (l, ManifestTypeExpr (type_expr_loc te, t), InitializerList (linit, ws)), t, None)
     | CastExpr (l, te, e) ->
-      let t = check_pure_type (pn,ilist) tparams Ghost te in
+      let t = check_pure_type_core typedefmap (pn,ilist) tparams te Ghost (if is_rust then allow_inferred_types else report_inferred_types_as_error) in
       let w = checkt_cast e t in
       (CastExpr (l, ManifestTypeExpr (type_expr_loc te, t), w), t, None)
     | TypedExpr (w, t) ->
@@ -5273,7 +5457,9 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
       end;
       begin match arr_t with
         ArrayType tp -> (WReadArray (l, w1, tp, w2), tp, None)
-      | StaticArrayType (tp, _) -> (WReadArray (l, w1, tp, w2), tp, None)
+      | StaticArrayType (tp, _) ->
+        let w1 = match w1 with WDeref (_, w_ptr, StaticArrayType _) -> w_ptr | _ -> w1 in
+        (WReadArray (l, w1, tp, w2), tp, None)
       | PtrType (StaticArrayType (tp, _)) -> (WOperation (l, Add, [w1; w2], arr_t), PtrType tp, None)
       | PtrType tp -> (WReadArray (l, w1, tp, w2), tp, None)
       | _ when language = Java -> static_error l "Target of array access is not an array." None
@@ -5504,7 +5690,18 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
     check_expr_t_core_core functypemap funcmap classmap interfmap (pn, ilist) tparams tenv inAnnotation e t0 false
   and check_expr_t_core_core functypemap funcmap classmap interfmap (pn,ilist) tparams tenv (inAnnotation: bool option) e t0 isCast =
     match (e, unfold_inferred_type t0) with
-      (Operation(l, Div, [IntLit(_, i1, _, _, _); IntLit(_, i2, _, _, _)]), RealType) -> RealLit(l, (num_of_big_int i1) // (num_of_big_int i2), None)
+    | InitializerList (linit, es), (StructType (sn, targs) as t) ->
+      let (_, s_tparams, Some (_, fds, _), _, _) = List.assoc sn structmap in
+      let s_tpenv = List.combine s_tparams targs in
+      let ws =
+        List.map2
+          (fun (f, (_, _, tp, _, _)) (_, e) ->
+            let tp' = instantiate_type s_tpenv tp in
+            (Some (linit, f), check_expr_t_core functypemap funcmap classmap interfmap (pn,ilist) tparams tenv inAnnotation e tp'))
+          fds es
+      in
+      CastExpr (linit, ManifestTypeExpr (linit, t), InitializerList (linit, ws))
+    | (Operation(l, Div, [IntLit(_, i1, _, _, _); IntLit(_, i2, _, _, _)]), RealType) -> RealLit(l, (num_of_big_int i1) // (num_of_big_int i2), None)
     | (IntLit (l, n, _, _, _), PtrType _) when eq_big_int n zero_big_int -> WPureFunCall (l, "null_pointer", [], [])
     | (IntLit (l, n, _, _, _), PtrType _) when isCast ->
       if is_rust then
@@ -6456,9 +6653,9 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
       None ->
       let typeid_term = mk_typeid_term (Printf.sprintf "placeholder_%d" (Oo.id obj)) in
       let resolve tp = ctxt#assert_term (ctxt#mk_eq typeid_term (typeid_of_core_core l msg env tp)) in
-      Hashtbl.replace inferred_type_typeids obj (typeid_term, resolve);
+      Hashtbl.replace inferred_type_typeids obj (typeid_term, (fun tn -> List.mem_assoc (tparam_typeid_varname tn) env), resolve);
       typeid_term
-    | Some (typeid_term, _) ->
+    | Some (typeid_term, _, _) ->
       typeid_term
     end
   | tp -> static_error l (Printf.sprintf "%sTaking the typeid of type '%s' is not yet supported" (msg ()) (string_of_type tp)) None
@@ -6516,7 +6713,29 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
     in
     let packed = List.mem Packed attrs in
     let repr_c = dialect <> Some Rust || List.mem ReprC attrs in
-    assume_axiom (fun _ _ s -> (sn ^ "_size_limits", s, ctxt#mk_and (ctxt#mk_lt (ctxt#mk_intlit 0) s) (ctxt#mk_le s max_uintptr_term)));
+    let rust_type_definitely_inhabited_non_zst = function
+      | Bool | Int _ | RustChar | Float | Double | LongDouble | PtrType _ -> true
+      | StructType (("std::ptr::NonNull" | "std::num::NonZero" | "std::alloc::Layout" | "std::ptr::Alignment"), _) -> true
+      (* Atomic<T> requires T: AtomicPrimitive (bool, integers, raw pointers); none of these is a ZST. *)
+      | StructType ("std::sync::atomic::Atomic", _) -> true
+      | _ -> false
+    in
+    let rec rust_type_definitely_non_zst seen = function
+      | t when rust_type_definitely_inhabited_non_zst t -> true
+      | RustRefType _ -> true
+      | StaticArrayType (elemTp, LiteralConstType n) when sign_big_int (Z.to_big_int n) > 0 -> rust_type_definitely_non_zst seen elemTp
+      | InductiveType ("std::option::Option", [t_arg]) -> rust_type_definitely_inhabited_non_zst t_arg
+      | StructType (("std::ptr::Unique" | "std::boxed::Box" | "std::vec::Vec"), _) -> true
+      | StructType (sn0, _) when not (List.mem sn0 seen) ->
+        begin match try_assoc sn0 structmap with
+          Some (_, _, Some (_, fmap0, _), _, _) ->
+            List.exists (function (_, (_, Real, ft, _, _)) -> rust_type_definitely_non_zst (sn0 :: seen) ft | _ -> false) fmap0
+        | _ -> false
+        end
+      | _ -> false
+    in
+    let non_zst = dialect <> Some Rust || rust_type_definitely_non_zst [] (StructType (sn, [])) in
+    assume_axiom (fun _ _ s -> (sn ^ "_size_limits", s, ctxt#mk_and ((if non_zst then ctxt#mk_lt else ctxt#mk_le) (ctxt#mk_intlit 0) s) (ctxt#mk_le s max_uintptr_term)));
     match body_opt with
     | Some (_, fmap, _) ->
       let rec offset_iter fields current is_first =
@@ -6610,6 +6829,25 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
         | _ -> ()
       end
     | _ -> ()
+    end
+
+  let () =
+    !typeprojdefs |> List.iteri begin fun idx (tparams, pat_self, tr, pat_targs, assoc, rhs) ->
+      let proj_fn_name = Printf.sprintf "%s::%s_typeid" tr assoc in
+      if List.mem_assoc proj_fn_name purefuncmap then begin
+        try
+          ctxt#begin_formal;
+          let targs_env = List.mapi (fun i x -> (x ^ "_typeid", ctxt#mk_bound i ctxt#type_inductive)) tparams in
+          let lhs_t = typeid_of_type_projection tr (List.map (typeid_of_core dummy_loc targs_env) pat_targs) assoc (typeid_of_core dummy_loc targs_env pat_self) in
+          let rhs_t = typeid_of_core dummy_loc targs_env rhs in
+          let eq_t = ctxt#mk_eq lhs_t rhs_t in
+          ctxt#end_formal;
+          if tparams = [] then
+            ctxt#assert_term eq_t
+          else
+            ctxt#assume_forall (Printf.sprintf "assoc_type_proj_%d" idx) [lhs_t] (List.map (fun _ -> ctxt#type_inductive) tparams) eq_t
+        with StaticError _ -> ctxt#end_formal
+      end
     end
 
   let () = if fno_strict_aliasing && List.mem_assoc "has_type" purefuncmap then begin
@@ -7695,11 +7933,11 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
             let (_, pred_tparams, nbIndices, pts, predSymb, inputParamCount, inductiveness) = List.assoc rhs predfammap in
             predSymb
           | PureFuncType _ ->
-            let (_, ctor_tparams, PredType ([], ctor_ps', inputParamCount, _), ctor_ps, ctorSymb) = List.assoc rhs purefuncmap in
+            let (_, ctor_tparams, _, ctor_ps, ctorSymb) = List.assoc rhs purefuncmap in
             snd ctorSymb
         in ctxt#assert_term (ctxt#mk_eq type_pred_term rhs_sym);
       else
-        let (_, ctor_tparams, PredType ([], ctor_ps', inputParamCount, Inductiveness_Inductive), ctor_ps, ctorSymb) = List.assoc rhs purefuncmap in
+        let (_, ctor_tparams, _, ctor_ps, ctorSymb) = List.assoc rhs purefuncmap in
         ctxt#begin_formal;
         let targs_env = List.mapi (fun i x -> (x ^ "_typeid", ctxt#mk_bound i ctxt#type_inductive)) tparams in
         let targs = List.map snd targs_env in
@@ -8311,7 +8549,18 @@ let check_if_list_is_defined () =
 
   let check_shift_amount ass_term l t v =
     match language, ass_term with
-      CLang, Some assert_term ->
+      _, Some assert_term when is_rust ->
+      (* Rust: shifting by an amount outside 0..bits(T) of the left operand's type T is
+         undefined behavior for `unchecked_shl`/`unchecked_shr`, panics with overflow checks
+         on, and is masked otherwise; we require the amount to be in range. *)
+      begin match t with
+        Int (_, k) ->
+        let width = ctxt#mk_mul (ctxt#mk_intlit 8) (rank_size_term k) in
+        assert_term l (ctxt#mk_le (ctxt#mk_intlit 0) v) "Shifting by a negative amount is not allowed." None;
+        assert_term l (ctxt#mk_lt v width) "Shifting by an amount greater than or equal to the bit width of the operand is not allowed." None
+      | _ -> ()
+      end
+    | CLang, Some assert_term ->
       let width =
         match t with
           Int (Signed, k) -> ctxt#mk_sub (ctxt#mk_mul (ctxt#mk_intlit 8) (rank_size_term k)) (ctxt#mk_intlit 1)
@@ -8441,18 +8690,32 @@ let check_if_list_is_defined () =
       ctxt#mk_mod v1 v2
     | ShiftLeft ->
       begin match language, t, ass_term with
-        CLang, Int (Signed, _), Some assert_term ->
+        CLang, Int (Signed, _), Some assert_term when not is_rust ->
         assert_term l (ctxt#mk_le (ctxt#mk_intlit 0) v1) "Left-shifting a negative value has undefined behavior." None
       | _ -> ()
       end;
       check_shift_amount ass_term l t v2;
       let v = ctxt#mk_app shiftleft_symbol [v1;v2] in
+      (* The Rust frontend translates a MIR integer constant as a cast of a literal. *)
+      let e2 = match e2 with CastExpr (_, _, (WIntLit _ | Upcast (WIntLit _, _, _) as w)) when is_rust -> w | _ -> e2 in
       begin match e2 with
         WIntLit (_, n) | Upcast (WIntLit (_, n), _, _) when le_big_int zero_big_int n && le_big_int n (big_int_of_int 64) ->
         ctxt#assert_term (ctxt#mk_eq v (ctxt#mk_mul v1 (ctxt#mk_intlit_of_string (string_of_big_int (power_int_positive_big_int 2 n)))))
       | _ -> ()
       end;
-      check_overflow v
+      begin match t with
+        Int (_, _) when is_rust && ass_term <> None ->
+        (* In Rust, `x << n` (with `n` in range, checked above) keeps the low bits: bits
+           shifted out are discarded, for `<<` and `unchecked_shl` alike. The truncation
+           functions are opaque in the Rust prelude, so state the two facts we need: the
+           result is in range, and it equals `x * 2^n` when that is already in range. *)
+        let r = mk_truncate_term t v in
+        assume_bounds r t;
+        let min, max = limits_of_type t in
+        ctxt#assert_term (ctxt#mk_implies (ctxt#mk_and (ctxt#mk_le min v) (ctxt#mk_le v max)) (ctxt#mk_eq r v));
+        r
+      | _ -> check_overflow v
+      end
     | _ -> static_error l "This operator is not supported in this position." None
     end
 
@@ -8694,8 +8957,10 @@ let check_if_list_is_defined () =
     | WOperation (l, ShiftRight, [e1; e2], t) ->
       evs state [e1; e2] $. fun state [v1; v2] ->
       check_shift_amount ass_term l t v2;
+      (* In Rust, `>>` on a signed integer is an arithmetic shift; shiftright_symbol models
+         exactly that, so the C check below does not apply. *)
       begin match language, t, ass_term with
-        CLang, Int (Signed, _), Some assert_term ->
+        CLang, Int (Signed, _), Some assert_term when not is_rust ->
         begin match e1 with
           Upcast (_, Int (Unsigned, _), _) -> ()
         | _ ->

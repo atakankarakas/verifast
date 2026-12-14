@@ -12,7 +12,7 @@ let () = Register_provers.register_provers ()
 let code_snippet_of_loc l =
   let ((path1, line1, col1), (path2, line2, col2)) = root_caller_token l in
   assert (path1 = path2);
-  let text = readFile path1 in
+  let text = try readFile path1 with Sys_error _ -> "" in
   let lines = String.split_on_char '\n' text in
   if line1 > List.length lines || line2 > List.length lines then
     ""

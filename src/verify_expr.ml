@@ -322,6 +322,19 @@ module VerifyExpr(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
         []
     in
     let tparams1 = tparams0 @ tparams in
+    (* A contract `let type x = t in p` (a [LetTypeAsn]; the Rust frontend generates one, binding `Self`, for the prototype
+       of a trait impl function) also scopes over the parameter and return types; outside the contract, x is replaced by t. *)
+    let header_type_binding =
+      match contract_opt with
+        Some (LetTypeAsn (_, x, t, _), _) when not (List.mem x tparams1) -> Some (x, t)
+      | _ -> None
+    in
+    let header_tparams = match header_type_binding with None -> tparams1 | Some (x, _) -> x::tparams1 in
+    let instantiate_header_type t =
+      match header_type_binding with
+        None -> t
+      | Some (x, xt) -> instantiate_type ((x, xt)::List.map (fun y -> (y, GhostTypeParam y)) tparams1) t
+    in
     tparams_with_bounds |> List.iter begin fun (x, {sized}) ->
       if sized then
         register_tparam_sized x
@@ -339,7 +352,7 @@ module VerifyExpr(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
       iter ss
     | None -> ()
     end;
-    let rt = match rt with None -> None | Some rt -> Some (check_pure_type (pn,ilist) tparams1 Ghost rt) in
+    let rt = match rt with None -> None | Some rt -> Some (check_pure_type (pn,ilist) header_tparams Ghost rt) in
     let xmap, const_params =
       let rec iter xm const_params xs =
         match xs with
@@ -348,7 +361,7 @@ module VerifyExpr(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
           if String.empty <> x && List.mem_assoc x xm then static_error l ("Duplicate parameter name '" ^ x ^ "'") None;
           if List.mem_assoc x tenv0 then static_error l ("Parameter '" ^ x ^ "' hides existing variable '" ^ x ^ "'.") None;
           let is_const_param = match te with ConstTypeExpr _ -> true | _ -> false in
-          let t = check_pure_type (pn,ilist) tparams1 Ghost te in
+          let t = check_pure_type (pn,ilist) header_tparams Ghost te in
           let t =
             match t with
               ArrayType elemType | StaticArrayType (elemType, _) when language = CLang && not is_rust -> PtrType elemType
@@ -454,6 +467,8 @@ module VerifyExpr(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
         end
     in
     pop_tparam_bounds_table ();
+    let rt = Option.map instantiate_header_type rt in
+    let xmap = List.map (fun (x, t) -> (x, instantiate_header_type t)) xmap in
     (rt, xmap, const_params, functype_opt, pre, pre_tenv, post)
   
   let is_transparent_stmt s =
@@ -1930,9 +1945,20 @@ module VerifyExpr(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
       let elemCountTerm = eval_const_type l typeid_env elemCount in
       begin match dialect with
         Some Rust ->
-        let pats = [TermPat addr; TermPat (elemCountTerm); dummypat] in
-        consume_chunk rules h typeid_env [] [] [] l ((if consumeUninitChunk then array__symb () else array_symb ()), true) [elemTp] real_unit coefpat (Some 2) pats $. fun chunk h _ [_; _; elems] _ _ _ _ ->
-        cont [chunk] h (Some elems)
+        let has_whole_array_chunk =
+          List.exists (function
+            Chunk (gn, [t'], _, [a; _], _) ->
+              (predname_eq gn (generic_points_to_symb (), true) || (consumeUninitChunk && predname_eq gn (generic_points_to__symb (), true))) &&
+              definitely_equal a addr &&
+              (match unfold_inferred_type t' with StaticArrayType _ -> true | _ -> false)
+          | _ -> false) h
+        in
+        if has_whole_array_chunk then
+          consume_points_to_chunk ()
+        else
+          let pats = [TermPat addr; TermPat (elemCountTerm); dummypat] in
+          consume_chunk rules h typeid_env [] [] [] l ((if consumeUninitChunk then array__symb () else array_symb ()), true) [elemTp] real_unit coefpat (Some 2) pats $. fun chunk h _ [_; _; elems] _ _ _ _ ->
+          cont [chunk] h (Some elems)
       | _ ->
       match try_pointee_pred_symb0 elemTp with
         Some (_, _, _, arrayPredSymb, _, _, _, _, _, _, _, uninitArrayPredSymb) ->
@@ -2149,10 +2175,11 @@ module VerifyExpr(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
     consume_chunk rules h [] [] [] [] l (call_perm__symb, true) [] real_unit real_unit_pat (Some 2) [TermPat currentThread; TermPat t] $. fun _ h _ _ _ _ _ _ ->
     cont h
 
-  let is_lifetime tp =
+  let rec is_lifetime tp =
     match tp with
       StaticLifetime -> true
     | GhostTypeParam x when String.starts_with ~prefix:"'" x -> true
+    | InferredType (_, {contents = EqConstraint t'}) -> is_lifetime t'
     | _ -> false
   
   let verify_call funcmap eval_h l (pn, ilist) xo g targs pats (callee_tparams_with_bounds, tr, ps, funenv, pre, post, epost, terminates, dynamic_dispatch) pure is_upcall target_class leminfo sizemap h tparams tenv ghostenv env cont econt =
