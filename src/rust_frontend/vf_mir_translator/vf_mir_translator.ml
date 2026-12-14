@@ -1967,6 +1967,8 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
       let body_imp_loc = Args.body_imp_loc
       let body_tr_defs_ctx = Args.body_tr_defs_ctx
       let local_mir_tys : (string, D.ty) Hashtbl.t = Hashtbl.create 16
+      (* Maps each Box-typed local `b` assigned by `b = deref_copy *r` to `r` *)
+      let box_deref_copy_refs : (string, string) Hashtbl.t = Hashtbl.create 4
 
       let fetch_ghost_stmts_before (l : Ast.loc0) =
         let* gs_before, gs_rem =
@@ -3430,13 +3432,19 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
           match cast_data with
             {operand=Copy {local; projection=[BoxAsNonNull _]}} ->
             let id = translate_local_decl_id_ local.name in
+            (* If the Box is a `deref_copy` of `*r`, use the original Box at `r` rather than the copy. *)
+            let box_ptr_expr =
+              match Hashtbl.find_opt State.box_deref_copy_refs id with
+              | Some ref_id -> Ast.Var (loc, ref_id)
+              | None -> Ast.AddressOf (loc, Ast.Var (loc, id))
+            in
             let e =
               ( Ast.CallExpr
                 ( loc,
                   "std::boxed::Box::<T, A>::as_mut_ptr",
                   [],
                   [],
-                  [ LitPat (AddressOf (loc, Var (loc, id))) ],
+                  [ LitPat box_ptr_expr ],
                   Static ))
             in
             Ok (`TrRvalueExpr e)
@@ -3551,6 +3559,30 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
             Rocq_writer.rocq_print_argument TranslatorArgs.rocq_writer @@ fun () ->
             translate_rvalue rhs_rvalue_cpn loc
           in
+          let is_box_local id =
+            match Hashtbl.find_opt State.local_mir_tys id with
+            | Some ty -> (match decode_ty ty with `Adt ("std::boxed::Box", _, _) -> true | _ -> false)
+            | None -> false
+          in
+          let is_ref_local id =
+            match Hashtbl.find_opt State.local_mir_tys id with
+            | Some { kind = Ref _; _ } -> true
+            | _ -> false
+          in
+          match rhs_rvalue, lhs_place with
+          (* `b = deref_copy *r` with `r: &Box<T, A>` or `&mut Box<T, A>`. A Box is not Copy and cannot be
+             moved out of a reference, so MIR copies a Box out of `*r` only through `CopyForDeref`, whose result
+             is used only as the base of a deref projection, i.e. (after box deref elaboration) through
+             `BoxAsNonNull`. We do not perform the copy; the `BoxAsNonNull` cast uses the original Box at `r`
+             instead (see `box_deref_copy_refs`). *)
+          | `TrRvalueExpr (Ast.Deref (_, Ast.Var (_, ref_id))), Ast.Var (_, lhs_id)
+            when is_box_local lhs_id && is_ref_local ref_id ->
+              Hashtbl.replace State.box_deref_copy_refs lhs_id ref_id;
+              Ok []
+          | _ ->
+          (match lhs_place with
+           | Ast.Var (_, lhs_id) -> Hashtbl.remove State.box_deref_copy_refs lhs_id
+           | _ -> ());
           match rhs_rvalue with
           | `TrRvalueExpr rhs_expr ->
               (match lhs_place, rhs_expr with
