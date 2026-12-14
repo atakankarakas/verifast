@@ -3241,6 +3241,7 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
   let inferred_type_typeids = Hashtbl.create 100
   let resolve_inferred_type obj state tp =
     if dbg_inferred then dbg (Printf.sprintf "VFDBG resolve %d := %s" (Oo.id obj) (string_of_type tp));
+    if dbg_inferred then begin match tp with GhostTypeParam x | BoundedGhostTypeParam (x, _) when x <> "" && x.[0] = '\'' -> dbg ("VFDBG stack " ^ String.concat " <- " (String.split_on_char '\n' (Printexc.raw_backtrace_to_string (Printexc.get_callstack 30)))) | _ -> () end;
     state := EqConstraint tp;
     match Hashtbl.find_opt inferred_type_typeids obj with
       None -> ()
