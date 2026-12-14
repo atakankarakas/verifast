@@ -3124,8 +3124,15 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
       | AddWithOverflow -> Ok (`WithOverflow ("#wrapping_add", "#overflowing_add"))
       | SubWithOverflow -> Ok (`WithOverflow ("#wrapping_sub", "#overflowing_sub"))
       | MulWithOverflow -> Ok (`WithOverflow ("#wrapping_mul", "#overflowing_mul"))
-      | Shl -> failwith "Todo: BinOp::Shl"
-      | Shr -> failwith "Todo: BinOp::Shr"
+      (* The unchecked operators have undefined behavior on overflow (and, for the shifts,
+         on a shift amount of at least the bit width), so they get the same overflow and
+         shift-amount checks as the ordinary operators. MIR's ordinary shifts mask the
+         shift amount instead; requiring it to be in range is stricter. *)
+      | AddUnchecked -> Ok (`Regular Ast.Add)
+      | SubUnchecked -> Ok (`Regular Ast.Sub)
+      | MulUnchecked -> Ok (`Regular Ast.Mul)
+      | Shl | ShlUnchecked -> Ok (`Regular Ast.ShiftLeft)
+      | Shr | ShrUnchecked -> Ok (`Regular Ast.ShiftRight)
       | Eq -> Ok (`Regular Ast.Eq)
       | Lt -> Ok (`Regular Ast.Lt)
       | Le -> Ok (`Regular Ast.Le)

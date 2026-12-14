@@ -47,6 +47,7 @@ verifast -skip_specless_fns nonnull_into.rs
 verifast trait_fn_explicit_specs.rs
 verifast -ignore_unwind_paths trait_fn_explicit_specs.rs
 verifast -allow_should_fail raw_slice_ptr_field.rs
+verifast -allow_should_fail unchecked_ops_and_shifts.rs
 cd purely_unsafe
   verifast enum_discr.rs
   verifast -ignore_unwind_paths leftpad.rs

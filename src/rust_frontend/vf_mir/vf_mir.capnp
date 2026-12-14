@@ -655,6 +655,11 @@ struct Rvalue {
                 addWithOverflow @17: Void;
                 subWithOverflow @18: Void;
                 mulWithOverflow @19: Void;
+                addUnchecked @20: Void;
+                subUnchecked @21: Void;
+                mulUnchecked @22: Void;
+                shlUnchecked @23: Void;
+                shrUnchecked @24: Void;
             }
         }
         operator @0: BinOp;

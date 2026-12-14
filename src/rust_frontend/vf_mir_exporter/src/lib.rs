@@ -2517,6 +2517,11 @@ use rustc_span::RemapPathScopeComponents;
                 mir::BinOp::AddWithOverflow => bin_op_cpn.set_add_with_overflow(()),
                 mir::BinOp::SubWithOverflow => bin_op_cpn.set_sub_with_overflow(()),
                 mir::BinOp::MulWithOverflow => bin_op_cpn.set_mul_with_overflow(()),
+                mir::BinOp::AddUnchecked => bin_op_cpn.set_add_unchecked(()),
+                mir::BinOp::SubUnchecked => bin_op_cpn.set_sub_unchecked(()),
+                mir::BinOp::MulUnchecked => bin_op_cpn.set_mul_unchecked(()),
+                mir::BinOp::ShlUnchecked => bin_op_cpn.set_shl_unchecked(()),
+                mir::BinOp::ShrUnchecked => bin_op_cpn.set_shr_unchecked(()),
                 _ => todo!(),
             }
         }
