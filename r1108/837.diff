@@ -76,7 +76,7 @@ index e247c563c9d..9d27677a7d3 100644
  
  ---
 diff --git a/verifast-proofs/core/iter/adapters/TRUSTED-BASE.md b/verifast-proofs/core/iter/adapters/TRUSTED-BASE.md
-index 7a2844b29f8..3d1369bf929 100644
+index 7a2844b29f8..6bf163373a7 100644
 --- a/verifast-proofs/core/iter/adapters/TRUSTED-BASE.md
 +++ b/verifast-proofs/core/iter/adapters/TRUSTED-BASE.md
 @@ -8,6 +8,7 @@ This document provides a 1-to-1 audit of every tool patch, external specificatio
@@ -125,10 +125,23 @@ index 7a2844b29f8..3d1369bf929 100644
 +| `iter::ExactSizeIterator::len` | As for `size_hint`: with `size_hint_post` read as `true`, `h` can be `(result, None)`, and `0 <= result <= usize::MAX` holds for every `usize`. |
 +| `iter::adapters::zip::TrustedRandomAccessNoCoerce::size` | As for `len`. `TrustedRandomAccessNoCoerce` is also an `unsafe trait`. |
 +| `iter::Iterator::try_for_each` | **Not true for every implementation:** an override can call the closure again after it returned `Break`. `Filter::next_chunk_dropless` and `FilterMap::next_chunk` in the standard library rely on it; this is the stdlib's own caveat (§6 item 2, `rust-lang/rust#161266`). |
-+| `iter::Iterator::by_ref` | **Not true for every implementation:** an override can return a different `&mut Self` (for example a leaked one), so `result == self` can be false. The only call on a generic iterator is `self.iter.by_ref().rev().take(rem).next_chunk()` in `ArrayChunks::next_back_remainder`. Whichever iterator `by_ref` returns, `take(rem)` with `rem < N` yields at most `rem` items, so `next_chunk::<N>()` returns `Err` and `unwrap_err_unchecked` is still sound. The proof uses the equation only to keep the ownership of `self.iter` across the call. |
++| `iter::Iterator::by_ref` | The same as the default contract: `<&'a mut Self>.own` in and out. The harness signature names the elided lifetime (`fn by_ref<'a>(&'a mut self) -> &'a mut Self`, in both `original/lib.rs` and `verified/lib.rs`) so that the spec can mention it, and the call in `ArrayChunks::next_back_remainder` passes it as a ghost argument (`by_ref/*@::<I, 'rem>@*/()`). An earlier spec, `ens result == self`, was false for an override that returns a different `&mut Self` (for example a leaked one); it was replaced. |
  
  ### 3.5 Verified Closures and Unforgeable `closure_fn` Binding (`vf_mir_translator.ml`)
  - Translates verified closure MIR bodies (`filter::next_chunk_dropless::{closure#0}`, `filter_map::next_chunk::{closure#0}`, `array_chunks::fold::{closure#0}`) as VeriFast functions and binds each constructed closure value to its verified body function pointer via `std::verifast::bind_closure` (`closure_fn<F>(f, fn_ptr)`), ensuring `Iterator::try_for_each` and `core::array::from_fn` invoke the exact symbolically verified closure body.
+diff --git a/verifast-proofs/core/iter/adapters/original/lib.rs b/verifast-proofs/core/iter/adapters/original/lib.rs
+index d0f5f4ee652..3098959d3fc 100644
+--- a/verifast-proofs/core/iter/adapters/original/lib.rs
++++ b/verifast-proofs/core/iter/adapters/original/lib.rs
+@@ -399,7 +399,7 @@ pub mod iter {
+             self.next()
+         }
+ 
+-        fn by_ref(&mut self) -> &mut Self
++        fn by_ref<'a>(&'a mut self) -> &'a mut Self
+         where
+             Self: Sized,
+         {
 diff --git a/verifast-proofs/core/iter/adapters/trusted-safe-trait-contracts.txt b/verifast-proofs/core/iter/adapters/trusted-safe-trait-contracts.txt
 new file mode 100644
 index 00000000000..77e5fb499e0
@@ -838,6 +851,40 @@ index b37c21475e3..fd4dc4482cc 100644
  diff --git a/src/verifast1.ml b/src/verifast1.ml
  index e0bff63..b346f0f 100644
  --- a/src/verifast1.ml
+diff --git a/verifast-proofs/core/iter/adapters/verified/iter/adapters/array_chunks.rs b/verifast-proofs/core/iter/adapters/verified/iter/adapters/array_chunks.rs
+index 62e714a5488..1eab2fb061a 100644
+--- a/verifast-proofs/core/iter/adapters/verified/iter/adapters/array_chunks.rs
++++ b/verifast-proofs/core/iter/adapters/verified/iter/adapters/array_chunks.rs
+@@ -252,7 +252,7 @@ where
+             // SAFETY: `unwrap_err` always succeeds because x % N < N for all x.
+             remainder = unsafe {
+                 self.iter
+-                    .by_ref()
++                    .by_ref/*@::<I, 'rem>@*/()
+                     .rev/*@::<&'rem mut I>@*/()
+                     .take/*@::<iter::Rev<&'rem mut I>>@*/(rem)
+                     .next_chunk()
+diff --git a/verifast-proofs/core/iter/adapters/verified/lib.rs b/verifast-proofs/core/iter/adapters/verified/lib.rs
+index e2cb18bb5c3..d079924a679 100644
+--- a/verifast-proofs/core/iter/adapters/verified/lib.rs
++++ b/verifast-proofs/core/iter/adapters/verified/lib.rs
+@@ -1024,12 +1024,12 @@ pub mod iter {
+             self.next()
+         }
+ 
+-        fn by_ref(&mut self) -> &mut Self
++        fn by_ref<'a>(&'a mut self) -> &'a mut Self
+         where
+             Self: Sized,
+-        //@ req true;
+-        //@ ens result == self;
+-        //@ on_unwind_ens false;
++        //@ req thread_token(?t) &*& [?q]lifetime_token('a) &*& <&'a mut Self>.own(t, self);
++        //@ ens thread_token(t) &*& [q]lifetime_token('a) &*& <&'a mut Self>.own(t, result);
++        //@ on_unwind_ens thread_token(t) &*& [q]lifetime_token('a);
+         {
+             self
+         }
 diff --git a/verifast-proofs/core/iter/adapters/verify.sh b/verifast-proofs/core/iter/adapters/verify.sh
 index 8c9725ba031..69777a39b18 100755
 --- a/verifast-proofs/core/iter/adapters/verify.sh
