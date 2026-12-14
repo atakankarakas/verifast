@@ -3235,8 +3235,12 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
       StaticArrayType (t, _) when not is_rust -> normalize_pointee_type t
     | _ -> t
 
+  let dbg_chan = match Sys.getenv_opt "VF_DBG_INFERRED" with Some f when f <> "" -> Some (open_out_gen [Open_append; Open_creat] 0o644 f) | _ -> None
+  let dbg s = match dbg_chan with Some c -> output_string c s; output_char c '\n'; flush c | None -> ()
+  let dbg_inferred = dbg_chan <> None
   let inferred_type_typeids = Hashtbl.create 100
   let resolve_inferred_type obj state tp =
+    if dbg_inferred then dbg (Printf.sprintf "VFDBG resolve %d := %s" (Oo.id obj) (string_of_type tp));
     state := EqConstraint tp;
     match Hashtbl.find_opt inferred_type_typeids obj with
       None -> ()
@@ -6577,6 +6581,7 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
     begin match Hashtbl.find_opt inferred_type_typeids obj with
       None ->
       let typeid_term = mk_typeid_term (Printf.sprintf "placeholder_%d" (Oo.id obj)) in
+      if dbg_inferred then dbg (Printf.sprintf "VFDBG placeholder %d at %s" (Oo.id obj) (string_of_loc l));
       let resolve tp = ctxt#assert_term (ctxt#mk_eq typeid_term (typeid_of_core_core l msg env tp)) in
       Hashtbl.replace inferred_type_typeids obj (typeid_term, resolve);
       typeid_term
