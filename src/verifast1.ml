@@ -1991,7 +1991,6 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
     @ List.map (fun (cn, (l, _, _, _, _, _, _, tparams)) -> (cn, (l, List.length tparams))) interfmap1
     @ List.map (fun (cn, InterfaceInfo (l, _, _, _, _, tparams)) -> (cn, (l, List.length tparams))) interfmap0
 
-<<<<<<< HEAD
   let typeprojdefs : (string list * type_ * string * type_ list * string * type_) list ref = ref []
 
   let rec match_proj_type tparams tpenv pat t =
@@ -2040,7 +2039,10 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
     | p::ps, t::ts ->
       begin match match_proj_type tparams tpenv p t with
         Some tpenv -> match_proj_types tparams tpenv ps ts
-=======
+      | None -> None
+      end
+    | _ -> None
+
   (* Matches type t, which may contain unconstrained inference variables, against type pat. If the
      types are equal once those inference variables are bound, returns the bindings, added to the
      given ones; an inference variable that occurs more than once must be bound to the same type. *)
@@ -2064,12 +2066,10 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
     | pat :: pats, t :: ts ->
       begin match match_inferred_type bindings pat t with
         Some bindings -> match_inferred_types bindings pats ts
->>>>>>> refs/pr/1103
       | None -> None
       end
     | _ -> None
 
-<<<<<<< HEAD
   let rec normalize_projection_type fuel t traitName traitArgs assocTypeName =
     if fuel <= 0 then ProjectionType (t, traitName, traitArgs, assocTypeName)
     else
@@ -2092,9 +2092,6 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
 
   and instantiate_type tpenv t = instantiate_type_core 32 tpenv t
   and instantiate_type_core fuel tpenv t =
-=======
-  let rec instantiate_type tpenv t =
->>>>>>> refs/pr/1103
     if tpenv = [] then t else
     match t with
       RealTypeParam x | GhostTypeParam x | BoundedGhostTypeParam (x, _) -> (try List.assoc x tpenv  with _ -> failwith 
@@ -2121,7 +2118,6 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
         begin match try_assoc (traitName, traitArgs, assocTypeName) eqs with
           Some t -> t
         | None ->
-<<<<<<< HEAD
           let rec eq_up_to_lfts t1 t2 =
             let rec deref t =
               match t with
@@ -2149,8 +2145,7 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
           in
           begin match found with
             Some (_, t) -> t
-          | None -> normalize_projection_type fuel t traitName traitArgs assocTypeName
-=======
+          | None ->
           (* MIR bodies have their lifetimes erased, so the trait arguments of a projection such as
              <F as FnOnce<(S<'_>,)>>::Output at a call site may contain inference variables. If exactly
              one bound of the type parameter matches once these are bound, bind them and use that bound. *)
@@ -2166,8 +2161,8 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
             [(bindings, t')] ->
             List.iter (fun (r, pat) -> r := EqConstraint pat) bindings;
             t'
-          | _ -> ProjectionType (t, traitName, traitArgs, assocTypeName)
->>>>>>> refs/pr/1103
+          | _ -> normalize_projection_type fuel t traitName traitArgs assocTypeName
+          end
           end
         end
       | _ -> normalize_projection_type fuel t traitName traitArgs assocTypeName
