@@ -37,6 +37,7 @@ cd purely_unsafe
   verifast -ignore_unwind_paths leftpad.rs
   verifast arrays.rs
   verifast -ignore_unwind_paths const_ref_reborrow_and_inferred_lft.rs
+  verifast -ignore_unwind_paths inferred_lft_resolved_to_let_lft.rs
   verifast nested_array_points_to.rs
   verifast generic_fn_ptr.rs
   verifast -allow_assume std_thread.rs
