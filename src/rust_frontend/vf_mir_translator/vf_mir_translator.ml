@@ -5773,7 +5773,7 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
   let translate_trait (adt_defs : Mir.adt_def_tr list)
       (skip_specless_fns : bool) (trait_cpn : TraitRd.t) =
     let name = TraitRd.name_get trait_cpn in
-    if not (TraitRd.is_public_get trait_cpn) then
+    if not (TraitRd.is_exported_get trait_cpn) then
       Hashtbl.replace private_local_traits (canonicalize_item_name name) ();
     let* required_fns =
       CapnpAux.ind_list_get_list (TraitRd.required_fns_get trait_cpn)
