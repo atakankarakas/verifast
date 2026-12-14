@@ -1328,6 +1328,11 @@ use rustc_span::RemapPathScopeComponents;
                     Self::encode_ty(enc_ctx.tcx, enc_ctx, type_outlives_clause.0, to_cpn.reborrow().init_ty());
                     Self::encode_region(enc_ctx.tcx, type_outlives_clause.1, to_cpn.init_region());
                 }
+                ty::ClauseKind::ConstArgHasType(const_, ty) => {
+                    let mut const_arg_cpn = clause_cpn.init_const_arg_has_type();
+                    Self::encode_typesystem_constant(enc_ctx.tcx, enc_ctx, &const_, const_arg_cpn.reborrow().init_const());
+                    Self::encode_ty(enc_ctx.tcx, enc_ctx, ty, const_arg_cpn.init_ty());
+                }
                 _ => clause_cpn.set_ignored(()),
             }
         }

@@ -422,12 +422,17 @@ struct Clause {
         ty @0: Ty;
         region @1: Region;
     }
+    struct ConstArgHasType { # const parameter C has type T
+        const @0: TyConst;
+        ty @1: Ty;
+    }
     union {
         outlives @0: Outlives;
         trait @2: Trait;
         projection @3: Projection;
         typeOutlives @4: TypeOutlives;
         ignored @1: Void; # A clause that we are ignoring for now
+        constArgHasType @5: ConstArgHasType;
     }
 }
 
