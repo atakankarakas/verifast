@@ -781,6 +781,14 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
         (String.sub name 0 (i - 2)
         ^ "::<impl std::"
         ^ String.sub name (i + 12) (String.length name - i - 12))
+    | Some i when substring_eq name (i - 2) "::<core::" ->
+      canonicalize_item_name
+        (String.sub name 0 (i - 2)
+        ^ "::<std::"
+        ^ String.sub name (i + 7) (String.length name - i - 7))
+    | Some 0 when String.starts_with ~prefix:"<[core::" name ->
+      canonicalize_item_name
+        ("std::<impl [std::" ^ String.sub name 8 (String.length name - 8))
     | _ ->
       if String.starts_with ~prefix:"core::" name then
         "std::" ^ String.sub name 6 (String.length name - 6)
@@ -5489,7 +5497,21 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
             in
             match contract_opt with
             | None -> Ok (None, (contract_template, false))
-            | Some contract -> Ok (Some contract_template, contract)
+            | Some contract ->
+                let is_public =
+                  match VisibilityRd.get (visibility_get body_cpn) with
+                  | VisibilityRd.Restricted -> false
+                  | _ -> true
+                in
+                let has_safety_proof =
+                  match contract with
+                  | ((_, (_, Some _), _, _), _) -> true
+                  | _ -> false
+                in
+                if is_public || is_trait_fn_get body_cpn || has_safety_proof then
+                  Ok (Some contract_template, contract)
+                else
+                  Ok (None, contract)
         in
         let span_cpn = span_get body_cpn in
         let* loc = translate_span_data span_cpn in

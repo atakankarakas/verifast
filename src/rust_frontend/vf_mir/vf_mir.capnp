@@ -776,6 +776,7 @@ struct TerminatorKind {
         place @0: Place;
         target @1: BasicBlockId;
         unwindAction @2: UnwindAction;
+        placeDoesNotNeedDrop @3: Bool;
     }
 
     struct AssertData {
