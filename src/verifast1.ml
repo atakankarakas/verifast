@@ -3366,8 +3366,13 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
     | _ -> t
 
   let current_stmt_env = ref []
+  let dbg_chan = match Sys.getenv_opt "VF_DBG_INFERRED" with Some f when f <> "" -> Some (open_out_gen [Open_append; Open_creat] 0o644 f) | _ -> None
+  let dbg s = match dbg_chan with Some c -> output_string c s; output_char c '\n'; flush c | None -> ()
+  let dbg_inferred = dbg_chan <> None
   let inferred_type_typeids = Hashtbl.create 100
   let resolve_inferred_type obj state tp =
+    if dbg_inferred then dbg (Printf.sprintf "VFDBG resolve %d := %s" (Oo.id obj) (string_of_type tp));
+    if dbg_inferred then begin match tp with GhostTypeParam x | BoundedGhostTypeParam (x, _) when x <> "" && x.[0] = '\'' -> dbg ("VFDBG stack " ^ String.concat " <- " (String.split_on_char '\n' (Printexc.raw_backtrace_to_string (Printexc.get_callstack 30)))) | _ -> () end;
     state := EqConstraint tp;
     match Hashtbl.find_opt inferred_type_typeids obj with
       None -> ()
@@ -6644,6 +6649,8 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
     begin match Hashtbl.find_opt inferred_type_typeids obj with
       None ->
       let typeid_term = mk_typeid_term (Printf.sprintf "placeholder_%d" (Oo.id obj)) in
+      if dbg_inferred then dbg (Printf.sprintf "VFDBG placeholder %d at %s" (Oo.id obj) (string_of_loc l));
+      if dbg_inferred then dbg ("VFDBG pstack " ^ String.concat " <- " (String.split_on_char '\n' (Printexc.raw_backtrace_to_string (Printexc.get_callstack 40))));
       let resolve tp = ctxt#assert_term (ctxt#mk_eq typeid_term (typeid_of_core_core l msg (env @ !current_stmt_env) tp)) in
       Hashtbl.replace inferred_type_typeids obj (typeid_term, resolve);
       typeid_term
