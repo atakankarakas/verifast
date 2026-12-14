@@ -42,6 +42,7 @@ cd purely_unsafe
   verifast generic_fn_ptr.rs
   verifast overflowing_ops.rs
   verifast assoc_type_proj_chain.rs
+  verifast -ignore_unwind_paths place_index.rs
   verifast -allow_assume std_thread.rs
   verifast -allow_should_fail -allow_dead_code nonmut_let_immut.rs
   verifast struct_exprs.rs

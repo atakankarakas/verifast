@@ -49,4 +49,7 @@ begin_parallel
   refinement-checker tuple-ref-arg_orig.rs tuple-ref-arg_verified.rs
   refinement-checker overflowing-ops_orig.rs overflowing-ops_verified.rs
   !refinement-checker overflowing-ops_orig.rs overflowing-ops_verified_bad.rs
+  refinement-checker place-index_orig.rs place-index_verified.rs
+  !refinement-checker place-index_orig.rs place-index_verified_bad.rs
+  !refinement-checker place-index_orig.rs place-index_verified_bad2.rs
 end_parallel
