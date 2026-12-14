@@ -3376,7 +3376,6 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
                 in
                 Ok (`TrRvalueAggregate init_stmts_builder))
 
-    let const_ref_locals : (string, unit) Hashtbl.t = Hashtbl.create 4
     (* If local `id` has type `&[T; N]`, `&mut [T; N]`, `*const [T; N]` or `*mut [T; N]`, returns N. *)
     let pointee_array_size_of_local (id : string) =
       match Hashtbl.find_opt State.local_mir_tys id with
@@ -5564,9 +5563,6 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
         end;
         Rocq_writer.rocq_print_tuple_element Args.rocq_writer @@ fun () ->
         Rocq_writer.rocq_print_big_record Args.rocq_writer @@ fun () ->
-        let moduleName = module_def_path_get body_cpn in
-        (* print_endline ("Translating Mod: " ^ moduleName ^ " --- Body: " ^ name); *)
-        let split_name = TrName.split_def_path moduleName name in
         let outer_const_param_value_types = !const_param_value_types in
         const_param_value_types := [];
         let impl_block_gens = impl_block_generics_get_list body_cpn |> List.map translate_generic_param_def in
@@ -8298,7 +8294,7 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
     | Param x, _ -> (
         match List.assoc_opt x env.type_env with
         | None -> Some { env with type_env = (x, ty2) :: env.type_env }
-        | Some ty1' -> if ty1' = ty2 then Some env else None)
+        | Some ty1' -> match_types env ty1' ty2)
     | Bool, Bool -> Some env
     | Never, Never -> Some env
     | Int intTy1, Int intTy2 -> if intTy1 = intTy2 then Some env else None
@@ -8529,9 +8525,10 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
                                                rhs_tr.vf_ty )))))
            | _ -> [])
 
-  (* [body_module_paths] maps the def path of each function body to the def path of its module. *)
+  (* [body_module_paths] maps the def path of each function body to the def path of its module; [kept_body_ids]
+     holds the bodies that are verified (see -skip_specless_fns). *)
   let compute_trait_impl_prototypes (adt_defs : Mir.adt_def_tr list)
-      body_module_paths traits_and_body_decls trait_impls =
+      kept_body_ids body_module_paths traits_and_body_decls trait_impls =
     trait_impls
     |> Util.flatmap (fun { loc = limpl; of_trait; gen_args; self_ty; generics; items } ->
            (* The impl's self type: a struct without type arguments, or the type that the first generic argument of the
@@ -8573,142 +8570,27 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
            let items =
              List.map (fun ({ name } : D.trait_impl_item) -> name) items
            in
-           let has_assoc_ty =
-             List.exists
-               (fun (it : D.trait_impl_item) ->
-                 match it.assoc_ty with D.Nothing -> false | D.Something _ -> true)
-               items
-           in
-           (* Some types (e.g. enums with lifetime arguments, like Cow<'_, [T]>)
-              make the translator raise instead of returning an Error. *)
-           let try_translate_ty t =
-             match translate_decoded_ty t limpl with
-             | Ok tr -> Some tr
-             | Error _ -> None
-             | exception Ast.StaticError _ -> None
-           in
-           if not has_assoc_ty then []
-           else
-           match (gen_args : D.generic_arg list) with
-           | { kind = D.Type self_ty_d } :: rest_args -> (
-               match try_translate_ty self_ty_d with
-               | None -> []
-               | Some self_ty_tr ->
-                   let rest_tes_opt =
-                     List.fold_right
-                       (fun (ga : D.generic_arg) acc ->
-                         match acc with
-                         | None -> None
-                         | Some tes -> (
-                             match ga with
-                             | { kind = D.Type t } -> (
-                                 match try_translate_ty t with
-                                 | Some tr -> Some (tr.vf_ty :: tes)
-                                 | None -> None)
-                             | { kind = D.Lifetime r } ->
-                                 Some (vf_ty_arg_of_region limpl r.id :: tes)
-                             | { kind = D.Const _ } -> None))
-                       rest_args (Some [])
-                   in
-                   match rest_tes_opt with
-                   | None -> []
-                   | Some trait_arg_tes ->
-                       let lhs_idents =
-                         List.fold_left te_free_idents
-                           (te_free_idents [] self_ty_tr.vf_ty)
-                           trait_arg_tes
-                       in
-                       items
-                       |> List.filter_map (fun (it : D.trait_impl_item) ->
-                              match it.assoc_ty with
-                              | D.Nothing -> None
-                              | D.Something rhs_d -> (
-                                  match try_translate_ty rhs_d with
-                                  | None -> None
-                                  | Some rhs_tr ->
-                                      let rhs_idents = te_free_idents [] rhs_tr.vf_ty in
-                                      let rhs_tparams_bound =
-                                        List.for_all
-                                          (fun x ->
-                                            (not (List.mem x tparams)) || List.mem x lhs_idents)
-                                          rhs_idents
-                                      in
-                                      if
-                                        (not rhs_tparams_bound)
-                                        || te_has_unsupported self_ty_tr.vf_ty
-                                        || te_has_unsupported rhs_tr.vf_ty
-                                        || List.exists te_has_unsupported trait_arg_tes
-                                      then None
-                                      else
-                                        let used_tparams =
-                                          List.filter (fun x -> List.mem x lhs_idents) tparams
-                                        in
-                                        Some
-                                          (Ast.TypeProjDef
-                                             ( limpl,
-                                               used_tparams,
-                                               self_ty_tr.vf_ty,
-                                               trait_name,
-                                               trait_arg_tes,
-                                               it.name,
-                                               rhs_tr.vf_ty )))))
-           | _ -> [])
-
-  (* The self type of a trait impl as a VeriFast type: taken from the first generic argument of the impl's trait
-     reference when that is a primitive type or a struct type whose type arguments are such types (e.g. `usize` or
-     `std::ops::Range<usize>`), and otherwise the exported self type path, a struct without type arguments. *)
-  let trait_impl_self_type limpl (gen_args : D.generic_arg list) self_ty =
-    let rec type_of_type_expr (te : Ast.type_expr) =
-      match te with
-      | Ast.ManifestTypeExpr (_, t) -> Some t
-      | Ast.StructTypeExpr (_, Some name, None, [], targs) ->
-          let ts = List.filter_map type_of_type_expr targs in
-          if List.length ts = List.length targs then Some (Ast.StructType (name, ts)) else None
-      | _ -> None
-    in
-    let from_trait_ref =
-      match gen_args with
-      | { kind = D.Type t } :: _ -> (
-          match translate_decoded_ty t limpl with
-          | Ok tr -> type_of_type_expr tr.vf_ty
-          | Error _ -> None
-          | exception Ast.StaticError _ -> None)
-      | _ -> None
-    in
-    match from_trait_ref with
-    | Some t -> Some t
-    | None -> if self_ty = "" then None else Some (Ast.StructType (self_ty, []))
-
-  let compute_trait_impl_prototypes (adt_defs : Mir.adt_def_tr list)
-      kept_body_ids traits_and_body_decls trait_impls =
-    trait_impls
-    |> Util.flatmap (fun { loc = limpl; of_trait; gen_args; self_ty; generics; items } ->
-           match if generics <> [] then None else trait_impl_self_type limpl gen_args self_ty with
-           | None -> []
-           | Some self_type ->
-           let items =
-             items
-             |> List.filter (fun ({ def_id; assoc_ty; _ } : D.trait_impl_item) ->
-                    assoc_ty = D.Nothing && ((not Args.skip_specless_fns) || Hashtbl.mem kept_body_ids def_id))
-             |> List.map (fun ({ name; def_id; _ } : D.trait_impl_item) -> (name, def_id))
-           in
-           (* [items] holds only the impl's functions (associated types are
-              filtered out above), minus the ones dropped by -skip_specless_fns. *)
            if of_trait = "std::ops::Drop" then (
-             assert (List.for_all (fun (x, _) -> x = "drop") items);
+             assert (items = [ "drop" ]);
              [] (* drop is safe *))
            else if of_trait = "std::ops::Deref" then (
-             assert (List.for_all (fun (x, _) -> x = "deref") items);
+             assert (items = [ "Target"; "deref" ]);
              [] (* Deref is safe *))
            else if of_trait = "std::ops::DerefMut" then (
-             assert (List.for_all (fun (x, _) -> x = "deref_mut") items);
+             assert (items = [ "deref_mut" ]);
              [] (* DerefMut is safe *))
            else if of_trait = "std::clone::Clone" then []
              (* clone is safe *)
              (* TODO: Support for traits from other crates. I think it is generally sound to ignore safe traits here *)
            else
              items
-             |> Util.flatmap (fun (item, item_def_id) ->
+             (* A function whose body -skip_specless_fns drops gets no prototype. *)
+             |> List.filter (fun item ->
+                    (not Args.skip_specless_fns)
+                    || match List.assoc_opt item item_def_ids with
+                       | Some def_id -> Hashtbl.mem kept_body_ids def_id
+                       | None -> true)
+             |> Util.flatmap (fun item ->
                     let trait_fn_name = Printf.sprintf "%s::%s" of_trait item in
                     (* The prototype must be declared under the same name, in the same module, as the impl function's
                        body (see [translate_body] and [modularize_fn_decl]), so that the body is checked against it;
@@ -8743,8 +8625,6 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
                                  false,
                                  [] )
                              when name = trait_fn_name ->
-                               (* `Self`, in the parameter and return types too, is bound to the impl's self type by the
-                                  [LetTypeAsn] below. *)
                                let self_ty_typeid =
                                  Ast.Typeid
                                    ( lf,
@@ -9228,7 +9108,7 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
                (TrName.translate_def_path (BodyRd.def_path_get body_cpn))
                (BodyRd.module_def_path_get body_cpn));
       let module_trait_impl_prototypes, toplevel_trait_impl_prototypes =
-        compute_trait_impl_prototypes adt_defs body_module_paths traits_and_body_decls trait_impls
+        compute_trait_impl_prototypes adt_defs kept_body_ids body_module_paths traits_and_body_decls trait_impls
         |> List.partition_map (fun (split_name, prototype) ->
                match split_name with
                | Some split_name -> Either.Left (split_name, prototype)
