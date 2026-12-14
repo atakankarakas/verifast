@@ -279,6 +279,7 @@ struct AdtDef {
     clauses @7: List(Clause);
     implementsDrop @8: Bool;
     isReprC @11: Bool;
+    isFromExpansion @12: Bool; # True if the ADT definition comes from a macro expansion
 }
 
 enum AliasTyKind {
@@ -575,7 +576,7 @@ struct AggregateKind {
         closure @3: ClosureData;
         coroutine @4: Void;
         coroutineClosure @5: Void;
-        rawPtr @6: Void; # Create a raw pointer from a thin pointer and metadata (length or vtable)
+        rawPtr @6: Ty; # Create a raw pointer from a thin pointer and metadata (length or vtable). The pointee type.
     }
 }
 
@@ -643,6 +644,11 @@ struct Rvalue {
                 ge @14: Void;
                 gt @15: Void;
                 offset @16: Void;
+                addUnchecked @17: Void;
+                subUnchecked @18: Void;
+                mulUnchecked @19: Void;
+                shlUnchecked @20: Void;
+                shrUnchecked @21: Void;
             }
         }
         operator @0: BinOp;
@@ -912,6 +918,7 @@ struct TraitImpl {
     generics @6: List(GenericParamDef);
     clauses @7: List(Clause);
     items @2: List(TraitImplItem);
+    isFromExpansion @9: Bool; # True if the impl comes from a macro expansion
 }
 
 struct Module {

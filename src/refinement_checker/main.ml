@@ -203,6 +203,73 @@ let rec skip_whitespace_and_checked_ranges contents offset checked_ranges =
     skip_whitespace_and_checked_ranges contents (max offset end_) checked_ranges
   | _ -> offset, checked_ranges
 
+let try_skip_macro_rules contents offset =
+  let len = String.length contents in
+  let kw = "macro_rules!" in
+  let kw_len = String.length kw in
+  (* Only allow skipping private crate-local macro_rules! definitions (never #[macro_export]),
+     since all expansions within the crate are exhaustively checked by check_bodies and
+     check_trait_impls_and_adts. *)
+  let has_macro_export_before pos =
+    let start = max 0 (pos - 128) in
+    let prefix = String.sub contents start (pos - start) in
+    let pat = "macro_export" in
+    let plen = String.length pat in
+    let rec search i =
+      if i + plen > String.length prefix then false
+      else if String.sub prefix i plen = pat then true
+      else search (i + 1)
+    in
+    search 0
+  in
+  if offset + kw_len <= len && String.sub contents offset kw_len = kw &&
+     not (has_macro_export_before offset) &&
+     (offset = 0 || not (match contents.[offset - 1] with 'a'..'z'|'A'..'Z'|'0'..'9'|'_' -> true | _ -> false)) then
+    let i = skip_whitespace contents (offset + kw_len) in
+    let rec scan_ident j =
+      if j < len && (match contents.[j] with 'a'..'z'|'A'..'Z'|'0'..'9'|'_' -> true | _ -> false) then
+        scan_ident (j + 1)
+      else j
+    in
+    let j = scan_ident i in
+    let name = String.sub contents i (j - i) in
+    let k = skip_whitespace contents j in
+    if name <> "" && k < len && contents.[k] = '{' then
+      let rec skip_braces pos depth =
+        if pos >= len then failwith "Unexpected EOF inside macro_rules!"
+        else if depth = 0 then pos
+        else match contents.[pos] with
+        | '/' when pos + 1 < len && (contents.[pos + 1] = '/' || contents.[pos + 1] = '*') ->
+          skip_braces (skip_whitespace contents pos) depth
+        | '"' ->
+          let rec skip_str q =
+            if q >= len then failwith "Unexpected EOF in string literal"
+            else if contents.[q] = '\\' then skip_str (q + 2)
+            else if contents.[q] = '"' then q + 1
+            else skip_str (q + 1)
+          in
+          skip_braces (skip_str (pos + 1)) depth
+        | '\'' ->
+          (* Lifetime like 'a or char literal like '{' *)
+          if pos + 2 < len && contents.[pos + 1] = '\\' then
+            let rec skip_chr q =
+              if q >= len then failwith "Unexpected EOF in char literal"
+              else if contents.[q] = '\'' then q + 1
+              else skip_chr (q + 1)
+            in
+            skip_braces (skip_chr (pos + 2)) depth
+          else if pos + 2 < len && contents.[pos + 2] = '\'' then
+            skip_braces (pos + 3) depth
+          else
+            skip_braces (pos + 1) depth
+        | '{' -> skip_braces (pos + 1) (depth + 1)
+        | '}' -> skip_braces (pos + 1) (depth - 1)
+        | _ -> skip_braces (pos + 1) depth
+      in
+      Some (name, skip_braces (k + 1) 1)
+    else None
+  else None
+
 (* Checks that the two files are identical, after collapsing whitespace and spans checked by the refinement checker *)
 let check_files_match (path0, path1) =
   if !verbosity >= verbosity_body then
@@ -263,13 +330,19 @@ let check_files_match (path0, path1) =
         (Printf.sprintf "Comparing %s to %s: Unexpected EOF in %s" path0
             path1 path0)
     else (
-      if contents0.[offset0] <> contents1.[offset1] then
-        failwith
-          (Printf.sprintf
-              "Comparing %s to %s: Mismatch at offset %d/%d: %c vs %c"
-              path0 path1 offset0 offset1 contents0.[offset0]
-              contents1.[offset1]);
-      iter (offset0 + 1) (offset1 + 1) checked_ranges0 checked_ranges1)
+      match try_skip_macro_rules contents0 offset0, try_skip_macro_rules contents1 offset1 with
+      | Some (m0, end0), Some (m1, end1) when m0 = m1 ->
+        let checked_ranges0 = List.filter (fun (s, _) -> s >= end0) checked_ranges0 in
+        let checked_ranges1 = List.filter (fun (s, _) -> s >= end1) checked_ranges1 in
+        iter end0 end1 checked_ranges0 checked_ranges1
+      | _ ->
+        if contents0.[offset0] <> contents1.[offset1] then
+          failwith
+            (Printf.sprintf
+                "Comparing %s to %s: Mismatch at offset %d/%d: %c vs %c"
+                path0 path1 offset0 offset1 contents0.[offset0]
+                contents1.[offset1]);
+        iter (offset0 + 1) (offset1 + 1) checked_ranges0 checked_ranges1)
   in
   iter 0 0 checked_ranges0 checked_ranges1
 
@@ -303,9 +376,126 @@ let check_modules () =
   let modules1 = verified_vf_mir.modules in
   List.iter2 check_module modules0 modules1
 
+let check_trait_impls_and_adts () =
+  let open Refinement_checker in
+  let make_genvs (g0 : (string * generic_param_kind) list) (g1 : (string * generic_param_kind) list) =
+    if List.length g0 <> List.length g1 then
+      error "Different number of generic parameters";
+    let l0, non_l0 = List.partition (fun (_, k) -> k = Lifetime) g0 in
+    let l1, non_l1 = List.partition (fun (_, k) -> k = Lifetime) g1 in
+    if List.length l0 <> List.length l1 then
+      error "Different number of lifetime parameters";
+    let lifetimes0 = List.mapi (fun i (n, _) -> (n, Region (Printf.sprintf "'_p%d" i))) l0 in
+    let lifetimes1 = List.mapi (fun i (n, _) -> (n, Region (Printf.sprintf "'_p%d" i))) l1 in
+    let rec build ts0 ts1 cs0 cs1 a b = match a, b with
+      | [], [] ->
+        ({lifetimes=lifetimes0; types=ts0; consts=cs0},
+         {lifetimes=lifetimes1; types=ts1; consts=cs1})
+      | (n0, Type)::r0, (n1, Type)::r1 ->
+        let canon = Printf.sprintf "T_p%d" (List.length ts0) in
+        build ((n0, Param canon)::ts0) ((n1, Param canon)::ts1) cs0 cs1 r0 r1
+      | (n0, Const)::r0, (n1, Const)::r1 ->
+        let canon = Printf.sprintf "C_p%d" (List.length cs0) in
+        build ts0 ts1 ((n0, ParamConstExpr canon)::cs0) ((n1, ParamConstExpr canon)::cs1) r0 r1
+      | _ -> error "Mismatched generic parameter kinds"
+    in
+    build [("Self", Param "Self")] [("Self", Param "Self")] [] [] non_l0 non_l1
+  in
+  let check_clauses genv0 cs0 genv1 cs1 =
+    let split cs =
+      let o, cs = List.partition (function Outlives _ -> true | _ -> false) cs in
+      let t, cs = List.partition (function Trait _ -> true | _ -> false) cs in
+      let pr, ig = List.partition (function Projection _ -> true | _ -> false) cs in
+      (o, t, pr, ig)
+    in
+    let o0, t0, pr0, ig0 = split cs0 in
+    let o1, t1, pr1, ig1 = split cs1 in
+    if List.length o0 <> List.length o1 || List.length t0 <> List.length t1 ||
+       List.length pr0 <> List.length pr1 || List.length ig0 <> List.length ig1 then
+      error "Clause counts do not match";
+    List.iter2 (fun c0 c1 -> check_clause_refines_clause genv0 c0 genv1 c1) o0 o1;
+    List.iter2 (fun c0 c1 -> check_clause_refines_clause genv0 c0 genv1 c1) t0 t1;
+    List.iter2 (fun c0 c1 -> check_clause_refines_clause genv0 c0 genv1 c1) pr0 pr1
+  in
+  (* Some types cannot be decoded yet (decode_ty fails with "TODO: ..."). An item with
+     such a type is accepted only if check_modules compares its source text: it is not
+     from a macro expansion and not inside a function body whose refinement was checked
+     instead (the text of such bodies is not compared). *)
+  let compared_as_text is_from_expansion span checked_spans =
+    not is_from_expansion &&
+    match span with
+      Dummy -> false
+    | Regular _ ->
+      let (p, l0, c0), (_, l1, c1) = decode_span span in
+      not (checked_spans |> List.exists (fun ((q, m0, d0), (_, m1, d1)) ->
+        p = q && compare (m0, d0) (l0, c0) <= 0 && compare (l1, c1) (m1, d1) <= 0))
+  in
+  let unless_undecodable_and_compared_as_text text0 text1 check =
+    try check () with
+      Failure msg when String.starts_with ~prefix:"TODO: " msg && text0 && text1 -> ()
+  in
+  let impl_key (ti : trait_impl) =
+    (ti.of_trait, ti.self_ty, ti.is_unsafe, ti.is_negative,
+     List.sort compare (List.map (fun (it : trait_impl_item) -> it.name) ti.items))
+  in
+  let orig_impls = List.sort (fun a b -> compare (impl_key a) (impl_key b)) original_vf_mir.trait_impls in
+  let verif_impls = List.sort (fun a b -> compare (impl_key a) (impl_key b)) verified_vf_mir.trait_impls in
+  if List.length orig_impls <> List.length verif_impls then
+    error "Number of trait impls in original and verified crates does not match";
+  List.iter2 (fun (ti0 : trait_impl) (ti1 : trait_impl) ->
+    if impl_key ti0 <> impl_key ti1 then
+      error (Printf.sprintf "Trait impl mismatch: %s for %s" ti0.of_trait ti0.self_ty);
+    unless_undecodable_and_compared_as_text
+      (compared_as_text ti0.is_from_expansion ti0.span !original_checked_spans)
+      (compared_as_text ti1.is_from_expansion ti1.span !verified_checked_spans) @@ fun () ->
+    let g0 = List.map decode_generic_param_def ti0.generics in
+    let g1 = List.map decode_generic_param_def ti1.generics in
+    let genv0, genv1 = make_genvs g0 g1 in
+    if List.map (decode_gen_arg genv0) ti0.gen_args <> List.map (decode_gen_arg genv1) ti1.gen_args then
+      error (Printf.sprintf "Trait impl generic arguments mismatch: %s for %s" ti0.of_trait ti0.self_ty);
+    check_clauses genv0 ti0.clauses genv1 ti1.clauses
+  ) orig_impls verif_impls;
+  let rec ind_list_to_list = function
+    | Nil -> []
+    | Cons {h; t} -> h :: ind_list_to_list t
+  in
+  let orig_adts = List.sort (fun (a : adt_def) (b : adt_def) -> compare a.id.name b.id.name) (ind_list_to_list original_vf_mir.adt_defs) in
+  let verif_adts = List.sort (fun (a : adt_def) (b : adt_def) -> compare a.id.name b.id.name) (ind_list_to_list verified_vf_mir.adt_defs) in
+  if List.length orig_adts <> List.length verif_adts then
+    error "Number of ADT definitions in original and verified crates does not match";
+  List.iter2 (fun (a0 : adt_def) (a1 : adt_def) ->
+    if (a0.id.name, a0.kind, a0.vis, a0.is_local, a0.is_repr_c, a0.implements_drop, a0.variances) <>
+       (a1.id.name, a1.kind, a1.vis, a1.is_local, a1.is_repr_c, a1.implements_drop, a1.variances) then
+      error (Printf.sprintf "ADT header mismatch: %s" a0.id.name);
+    (* A non-local ADT is the same definition (from the same dependency) on both sides. *)
+    unless_undecodable_and_compared_as_text
+      (not a0.is_local || compared_as_text a0.is_from_expansion a0.def_span !original_checked_spans)
+      (not a1.is_local || compared_as_text a1.is_from_expansion a1.def_span !verified_checked_spans) @@ fun () ->
+    let g0 = List.map decode_hir_generic_param a0.hir_generics.params in
+    let g1 = List.map decode_hir_generic_param a1.hir_generics.params in
+    let genv0, genv1 = make_genvs g0 g1 in
+    check_clauses genv0 a0.clauses genv1 a1.clauses;
+    let summarize_variants genv vs =
+      List.map (fun (v : variant_def) ->
+        (v.name, List.map (fun (f : variant_def_field_def) -> (f.name, f.vis, decode_ty genv f.ty)) v.fields)
+      ) vs
+    in
+    if summarize_variants genv0 a0.variants <> summarize_variants genv1 a1.variants then
+      error (Printf.sprintf "ADT variants/fields mismatch: %s" a0.id.name)
+  ) orig_adts verif_adts;
+  let non_closure_names bodies =
+    List.sort compare
+      (List.filter_map (fun (b : body) -> if b.def_kind = Closure || String.ends_with ~suffix:"__VeriFast_wrapper" b.def_path then None else Some b.def_path) bodies)
+  in
+  let orig_body_names = non_closure_names original_vf_mir.bodies in
+  let verif_body_names = non_closure_names verified_vf_mir.bodies in
+  if orig_body_names <> verif_body_names then
+    error "Set of non-closure MIR bodies in original and verified crates do not match"
+
 let () =
   try
     check_bodies ();
+    check_trait_impls_and_adts ();
     check_modules ();
     Printf.printf "No refinement errors found\n"
   with RefinementCheckFailure msg ->

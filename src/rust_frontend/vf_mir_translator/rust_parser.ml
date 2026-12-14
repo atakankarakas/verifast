@@ -607,6 +607,7 @@ and parse_stmt = function%parser
   [ (Lexed (sp1, _), Kwd "/*@"); parse_stmt as s; (Lexed (_, sp2), Kwd "@*/") ] ->
   PureStmt (Lexed (sp1, sp2), s)
 | [ (l, Kwd "inv"); parse_asn as p; (_, Kwd ";") ] -> InvariantStmt (l, p)
+| [ (l, Kwd "let_lft"); (_, PrimePrefixedIdent x); (_, Kwd "="); parse_expr as e; (_, Kwd ";") ] -> BlockStmt (l, [TypeWithTypeidDecl (l, "'" ^ x, CallExpr (l, "typeid_of_lft", [], [], [LitPat e], Static))], [], l, ref [])
 | [ (l, Kwd "req"); parse_asn as req; (_, Kwd ";"); (_, Kwd "ens"); parse_asn as ens; (_, Kwd ";") ] -> SpecStmt (l, req, ens)
 | [ (l, Kwd "open");
     [%let coef = opt parse_coef];
@@ -990,6 +991,8 @@ let rec string_of_type_expr = function
   IdentTypeExpr (_, None, x) -> x
 | ConstructedTypeExpr (_, x, targs) -> Printf.sprintf "%s<%s>" x (String.concat ", " (List.map string_of_type_expr targs))
 | ManifestTypeExpr (_, tp) -> Verifast0.rust_string_of_type tp
+| SliceTypeExpr (_, elem) -> Printf.sprintf "[%s]" (string_of_type_expr elem)
+| PtrTypeExpr (_, elem) -> Printf.sprintf "*mut %s" (string_of_type_expr elem)
 | tp -> static_error (type_expr_loc tp) "This form of type is not supported here" None
 
 let own_pred_decls_for_enum l en ctors tparams =
@@ -1033,6 +1036,9 @@ let rec parse_impl_rest l tparams = function%parser
     | IdentTypeExpr (lx, None, x) -> (lx, x, [])
     | ManifestTypeExpr (lx, tp) -> (lx, Printf.sprintf "<impl %s>" (Verifast0.rust_string_of_type tp), [])
     | ConstructedTypeExpr (lx, x, targs) -> (lx, x, targs)
+    | SliceTypeExpr (lx, elem) -> (lx, Printf.sprintf "<impl [%s]>" (string_of_type_expr elem), [])
+    | PtrTypeExpr (lx, SliceTypeExpr (_, elem)) -> (lx, Printf.sprintf "<impl *mut [%s]>" (string_of_type_expr elem), [])
+    | PtrTypeExpr (lx, elem) -> (lx, Printf.sprintf "<impl *mut %s>" (string_of_type_expr elem), [])
     | _ -> static_error (type_expr_loc tp) "This form of type is not supported here" None
   in
   let tpText =
