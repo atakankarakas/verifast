@@ -47,4 +47,6 @@ begin_parallel
   refinement-checker type-outlives_orig.rs type-outlives_verified.rs
   !refinement-checker type-outlives_orig.rs type-outlives_verified_bad.rs
   refinement-checker tuple-ref-arg_orig.rs tuple-ref-arg_verified.rs
+  refinement-checker overflowing-ops_orig.rs overflowing-ops_verified.rs
+  !refinement-checker overflowing-ops_orig.rs overflowing-ops_verified_bad.rs
 end_parallel
