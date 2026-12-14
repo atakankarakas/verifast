@@ -217,6 +217,48 @@ module VerifyProgram(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
     | StructType (s1, ds), StructType (s2, as_) when s1 = s2 && List.length ds = List.length as_ ->
       List.iter2 (infer_predctor_lifetime_targs tpenv) ds as_
     | _ -> ()
+  (** Rust: a reference that a non-ghost function receives as a parameter, and the address of a parameter of a
+      non-ghost function whose address is taken, satisfy Rust's validity invariant for references: non-null,
+      aligned, and dereferenceable for at most [isize::MAX] bytes. If the program declares the uninterpreted pure
+      function [std::ptr::ref_valid<T>(p: *T) -> bool], [assume_rust_ref_valid l env tp p cont] assumes
+      [std::ptr::ref_valid::<tp>(p)] and continues with [cont ()]. Ghost code cannot call a non-ghost function and
+      cannot take the address of a ghost variable, so it cannot obtain this fact for a pointer it made up (such
+      as address 0, where an empty [array] or [<[T]>.share] can be closed). *)
+  let assume_rust_ref_valid l env tp p cont =
+    match dialect, try_assoc "std::ptr::ref_valid" purefuncmap with
+      Some Rust, Some (_, [_], _, _, ref_valid_symb) ->
+      begin match (try Some (typeid_of_core l env tp) with StaticError _ -> None) with
+        Some typeid -> assume (mk_app ref_valid_symb [typeid; p]) cont
+      | None -> cont ()
+      end
+    | _ -> cont ()
+
+  (** Applies [assume_rust_ref_valid] to each [&[T]], [&mut [T]], [&[T; N]] and [&mut [T; N]] parameter of a
+      non-ghost function. *)
+  let assume_rust_slice_ref_params_valid l env params param_terms in_pure_context cont =
+    if in_pure_context then cont () else
+    let rec iter params =
+      match params with
+        [] -> cont ()
+      | (x, RustRefType (_, _, ((Slice _ | StaticArrayType _) as pointeeType))) :: params when List.mem_assoc x param_terms ->
+        assume_rust_ref_valid l env pointeeType (List.assoc x param_terms) @@ fun () ->
+        iter params
+      | _ :: params -> iter params
+    in
+    iter params
+
+  (** Applies [assume_rust_ref_valid] to the address of each parameter of a non-ghost function whose address is
+      taken (see [heapify_params]). *)
+  let assume_rust_heapy_params_valid l env heapy_ps in_pure_context cont =
+    if in_pure_context then cont () else
+    let rec iter heapy_ps =
+      match heapy_ps with
+        [] -> cont ()
+      | (_, _, _, t, addr) :: heapy_ps ->
+        assume_rust_ref_valid l env t addr @@ fun () ->
+        iter heapy_ps
+    in
+    iter heapy_ps
 
   let rec verify_stmt (pn,ilist) blocks_done lblenv tparams boxes pure leminfo funcmap predinstmap sizemap tenv ghostenv h env s tcont return_cont econt =
     current_stmt_env := env;
@@ -1123,6 +1165,8 @@ module VerifyProgram(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
           match t with
             StaticArrayType (elemTp, elemCount) when dialect <> Some Rust || !address_taken ->
             produce_object t
+          | StaticArrayType (elemTp, elemCount) when !address_taken ->
+            produce_object (RefType t)
           | StructType (sn, targs) when
               !address_taken ||
               language = CLang && dialect = Some Cxx ||
@@ -3394,6 +3438,7 @@ module VerifyProgram(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
   and verify_c_func_body loc (pn, ilist) tparams boxes in_pure_context leminfo funcmap predinstmap sizemap heapy_ps varargsLastParam h tenv env ghostenv post ss close_brace_loc return_cont =
     begin fun tcont ->
       heapify_params h tenv env heapy_ps $. fun h tenv env ->
+      assume_rust_heapy_params_valid loc env heapy_ps in_pure_context @@ fun () ->
       let h =
         match varargsLastParam with
           None -> h
@@ -3459,6 +3504,7 @@ module VerifyProgram(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
       execute_branch $. fun () ->
       with_context (Executing ([], env, l, sprintf "Verifying function '%s'" g)) $. fun () ->
       assume_ref_params_not_null ps penv @@ fun () ->
+      assume_rust_slice_ref_params_valid l env ps penv in_pure_context @@ fun () ->
       begin fun cont ->
         match penv, dialect, in_pure_context with
         | ("this", this_term) :: _, Some Cxx, false ->

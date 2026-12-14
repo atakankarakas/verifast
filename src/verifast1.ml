@@ -4321,25 +4321,23 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
               (rhs, rhs_type)
           | None ->
           match resolve Ghost (pn,ilist) lrhs rhs purefuncmap with
-            Some (rhs, (_, ctor_tparams, PredType ([], ctor_ps', inputParamCount, _), ctor_ps, _)) ->
+            Some (rhs, (_, ctor_tparams, ret_tp, ctor_ps, _)) ->
               if ctor_tparams <> [] then static_error l "The right-hand side predicate constructor has type parameters" None;
-              let pred_type = PredType ([], ctor_ps', inputParamCount, Inductiveness_Inductive) in
-              let rhs_type = List.fold_right (fun (_, pt) ctp -> PureFuncType (pt, ctp)) ctor_ps pred_type in
+              let rhs_type = List.fold_right (fun (_, pt) ctp -> PureFuncType (pt, ctp)) ctor_ps ret_tp in
               expect_type lrhs (Some true) rhs_type predType';
               (rhs, rhs_type)
           | None ->
             static_error l "No such predicate or predicate constructor" None
         else
           match resolve Ghost (pn,ilist) lrhs rhs purefuncmap with
-            Some (rhs, (_, ctor_tparams, PredType ([], ctor_ps', inputParamCount, Inductiveness_Inductive), ctor_ps, _)) ->
+            Some (rhs, (_, ctor_tparams, ret_tp, ctor_ps, _)) ->
               let tpenv = match zip ctor_tparams (List.map (fun x -> GhostTypeParam x) tparams) with
                   None -> static_error lrhs "Incorrect number of type arguments" None
                 | Some bs -> bs
               in
               let ctor_pts = instantiate_types tpenv (List.map snd ctor_ps) in
-              let ctor_pts' = instantiate_types tpenv ctor_ps' in
-              let pred_type = PredType ([], ctor_pts', inputParamCount, Inductiveness_Inductive) in
-              let rhs_type = List.fold_right (fun pt ctp -> PureFuncType (pt, ctp)) ctor_pts pred_type in
+              let ret_tp' = instantiate_type tpenv ret_tp in
+              let rhs_type = List.fold_right (fun pt ctp -> PureFuncType (pt, ctp)) ctor_pts ret_tp' in
               expect_type lrhs (Some true) rhs_type predType';
               (rhs, rhs_type)
           | None ->
@@ -4663,7 +4661,8 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
     | GhostTypeParam x -> None
     | BoundedGhostTypeParam (x, {sized}) -> if sized then Some true else None
     | InferredType _ -> None
-    | ProjectionType (t, traitName, traitArgs, assocTypeName) -> None
+    | ProjectionType (t, traitName, traitArgs, assocTypeName) ->
+      if List.mem (traitName ^ "::" ^ assocTypeName ^ "_typeid") sized_projection_typeids then Some true else None
     | _ -> failwith ("sizedness_of_type: unexpected type " ^ string_of_type t)
 
   let rec check_expr_core functypemap funcmap classmap interfmap (pn,ilist) tparams tenv (inAnnotation: bool option) e: (expr (* typechecked expression *) * type_ (* expression type *) * big_int option (* constant integer expression => value*)) =
@@ -5144,7 +5143,7 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
       in
       (CastExpr (l, ManifestTypeExpr (type_expr_loc te, t), InitializerList (linit, ws)), t, None)
     | CastExpr (l, te, e) ->
-      let t = check_pure_type (pn,ilist) tparams Ghost te in
+      let t = check_pure_type_core typedefmap (pn,ilist) tparams te Ghost (if is_rust then allow_inferred_types else report_inferred_types_as_error) in
       let w = checkt_cast e t in
       (CastExpr (l, ManifestTypeExpr (type_expr_loc te, t), w), t, None)
     | TypedExpr (w, t) ->
@@ -5516,7 +5515,9 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
       end;
       begin match arr_t with
         ArrayType tp -> (WReadArray (l, w1, tp, w2), tp, None)
-      | StaticArrayType (tp, _) -> (WReadArray (l, w1, tp, w2), tp, None)
+      | StaticArrayType (tp, _) ->
+        let w1 = match w1 with WDeref (_, w_ptr, StaticArrayType _) -> w_ptr | _ -> w1 in
+        (WReadArray (l, w1, tp, w2), tp, None)
       | PtrType (StaticArrayType (tp, _)) -> (WOperation (l, Add, [w1; w2], arr_t), PtrType tp, None)
       | PtrType tp -> (WReadArray (l, w1, tp, w2), tp, None)
       | _ when language = Java -> static_error l "Target of array access is not an array." None
@@ -8002,11 +8003,11 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
             let (_, pred_tparams, nbIndices, pts, predSymb, inputParamCount, inductiveness) = List.assoc rhs predfammap in
             predSymb
           | PureFuncType _ ->
-            let (_, ctor_tparams, PredType ([], ctor_ps', inputParamCount, _), ctor_ps, ctorSymb) = List.assoc rhs purefuncmap in
+            let (_, ctor_tparams, _, ctor_ps, ctorSymb) = List.assoc rhs purefuncmap in
             snd ctorSymb
         in ctxt#assert_term (ctxt#mk_eq type_pred_term rhs_sym);
       else
-        let (_, ctor_tparams, PredType ([], ctor_ps', inputParamCount, Inductiveness_Inductive), ctor_ps, ctorSymb) = List.assoc rhs purefuncmap in
+        let (_, ctor_tparams, _, ctor_ps, ctorSymb) = List.assoc rhs purefuncmap in
         ctxt#begin_formal;
         let targs_env = List.mapi (fun i x -> (x ^ "_typeid", ctxt#mk_bound i ctxt#type_inductive)) tparams in
         let targs = List.map snd targs_env in

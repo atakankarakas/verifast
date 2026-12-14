@@ -242,10 +242,19 @@ impl rustc_driver::Callbacks for CompilerCalls {
             bodies: Vec::new(),
         };
         tcx.hir_visit_all_item_likes_in_crate(&mut visitor);
+        for &local_def_id in tcx.mir_keys(()) {
+            if matches!(tcx.hir_node_by_def_id(local_def_id), rustc_hir::Node::ConstBlock(_)) {
+                visitor.bodies.push((local_def_id, tcx.def_span(local_def_id)));
+            }
+        }
 
         let mut bodies = Vec::new();
         // Trigger borrow checking of all bodies.
         for (def_id, span) in visitor.bodies {
+            if matches!(tcx.hir_node_by_def_id(def_id), rustc_hir::Node::ConstBlock(_)) {
+                bodies.push((tcx.mir_for_ctfe(def_id).clone(), span));
+                continue;
+            }
             //let _ = tcx.optimized_mir(def_id);
             let body = tcx.mir_drops_elaborated_and_const_checked(def_id);
             if body.is_stolen() {
@@ -1015,44 +1024,61 @@ use rustc_span::RemapPathScopeComponents;
             // Encode traits (consumes annotations)
             self.encode_traits(&mut req_adt_defs, vf_mir_cpn.reborrow());
 
+            // Extract annotations innermost-first (nested closures, inline const blocks and nested
+            // `fn` items before the enclosing body) without changing the emitted order of `self.bodies`.
             let mut expansion_spans = Vec::new();
-            vf_mir_cpn.fill_bodies(&self.bodies, |mut body_cpn, (body, span)| {
-                Self::encode_span_data(
-                    self.tcx,
-                    &span.data(),
-                    body_cpn.reborrow().init_fn_sig_span(),
-                );
-                let body_span = body.span.data();
-                // The spans of `fn` items nested inside this body: their annotations belong to
-                // them, not to this body.
-                let nested_fn_spans = self
-                    .bodies
-                    .iter()
-                    .filter(|(other, _)| {
-                        other.span != body.span
-                            && body_span.contains(other.span.data())
-                            && matches!(self.tcx.def_kind(other.source.def_id()), rustc_hir::def::DefKind::Fn | rustc_hir::def::DefKind::AssocFn)
-                    })
-                    .map(|(other, _)| other.span.data())
-                    .collect::<Vec<_>>();
+            let mut body_annots: Vec<Option<LinkedList<Box<GhostRange>>>> =
+                (0..self.bodies.len()).map(|_| None).collect();
+            // An inline const block's specification sits between `const` and the block, so its
+            // annotations are taken from the whole `const { ... }` expression.
+            let body_outer_span = |body: &mir::Body<'tcx>| -> Span {
+                let def_id = body.source.def_id();
+                if let Some(ldid) = def_id.as_local() {
+                    if matches!(self.tcx.hir_node_by_def_id(ldid), rustc_hir::Node::ConstBlock(_)) {
+                        let hir_id = self.tcx.local_def_id_to_hir_id(ldid);
+                        let pspan = self.tcx.hir_span(self.tcx.parent_hir_id(hir_id));
+                        return pspan.to(body.span);
+                    }
+                }
+                body.span
+            };
+            let mut extract_order: Vec<usize> = (0..self.bodies.len()).collect();
+            extract_order.sort_by_key(|&i| {
+                let sp = body_outer_span(&self.bodies[i].0);
+                sp.hi() - sp.lo()
+            });
+            for i in extract_order {
+                let body = &self.bodies[i].0;
+                let body_span = body_outer_span(body).data();
                 let in_body = |annot: &Box<GhostRange>| {
-                    let annot_span = annot
-                        .span()
-                        .expect("Dummy annot found during serialization")
-                        .data();
-                    body_span.contains(annot_span)
-                        && !nested_fn_spans.iter().any(|nested| nested.contains(annot_span))
+                    body_span.contains(
+                        annot
+                            .span()
+                            .expect("Dummy annot found during serialization")
+                            .data(),
+                    )
                 };
                 // All expansions of a macro share the annotations written in the macro
                 // body, so each such body gets its own copy. They are removed once all
                 // bodies are encoded.
-                let mut annots = if body.span.from_expansion() {
+                let extracted = if body.span.from_expansion() {
                     let shared = self.annots.iter().filter(|annot| in_body(annot)).cloned().collect::<LinkedList<_>>();
                     expansion_spans.push(body_span);
                     shared
                 } else {
                     self.annots.extract_if(|annot| in_body(annot)).collect::<LinkedList<_>>()
                 };
+                body_annots[i] = Some(extracted);
+            }
+            let mut body_idx = 0usize;
+            vf_mir_cpn.fill_bodies(&self.bodies, |mut body_cpn, (body, span)| {
+                Self::encode_span_data(
+                    self.tcx,
+                    &span.data(),
+                    body_cpn.reborrow().init_fn_sig_span(),
+                );
+                let mut annots = body_annots[body_idx].take().unwrap();
+                body_idx += 1;
                 let mut_annots = annots.extract_if(|annot| {
                     annot.kind == GhostRangeKind::Mut
                 }).map(|annot| {
@@ -1415,8 +1441,14 @@ use rustc_span::RemapPathScopeComponents;
                     def_kind_cpn.set_closure(());
                     true
                 }
+                hir::def::DefKind::AnonConst | hir::def::DefKind::Const if matches!(tcx.hir_node_by_def_id(def_id.expect_local()), rustc_hir::Node::ConstBlock(_)) => {
+                    let mut def_kind_cpn = body_cpn.reborrow().init_def_kind();
+                    def_kind_cpn.set_fn(());
+                    false
+                }
                 _ => std::todo!("Unsupported definition kind"),
             };
+            let is_inline_const = matches!(tcx.hir_node_by_def_id(def_id.expect_local()), rustc_hir::Node::ConstBlock(_));
 
             let def_path = tcx.def_path_str(def_id);
             body_cpn.set_def_path(&def_path);
@@ -1426,7 +1458,12 @@ use rustc_span::RemapPathScopeComponents;
                 body_cpn.set_module_def_path(&tcx.def_path_str(parent_module.to_def_id()));
             }
 
-            if !is_closure {
+            if is_inline_const {
+                Self::encode_unsafety(
+                    rustc_hir::Safety::Safe,
+                    body_cpn.reborrow().init_unsafety(),
+                );
+            } else if !is_closure {
                 Self::encode_unsafety(
                     tcx.fn_sig(def_id).skip_binder().safety(),
                     body_cpn.reborrow().init_unsafety(),
@@ -1457,9 +1494,45 @@ use rustc_span::RemapPathScopeComponents;
                 body_cpn.fill_impl_block_clauses(impl_clauses, |clause_cpn, clause| {
                     Self::encode_clause(enc_ctx, clause, clause_cpn);
                 });
+            } else if let Some(trait_did) = tcx.trait_of_assoc(def_id) {
+                let trait_clauses = tcx.clauses_of(trait_did).clauses;
+                body_cpn.fill_impl_block_clauses(trait_clauses, |clause_cpn, clause| {
+                    Self::encode_clause(enc_ctx, clause, clause_cpn);
+                });
+            } else if is_closure || is_inline_const {
+                // Collect parent generics chain (enclosing fn + impl block) so refinement-checker
+                // and vf_mir_translator have all generic params in scope when checking closure/inline-const bodies.
+                let mut parent_params = Vec::new();
+                let mut parent_clauses = Vec::new();
+                let mut cur = tcx.generics_of(def_id).parent;
+                let mut chain = Vec::new();
+                while let Some(p_did) = cur {
+                    chain.push(p_did);
+                    cur = tcx.generics_of(p_did).parent;
+                }
+                for p_did in chain.into_iter().rev() {
+                    parent_params.extend(tcx.generics_of(p_did).own_params.iter());
+                    if is_inline_const {
+                        parent_clauses.extend(tcx.clauses_of(p_did).clauses.iter());
+                    }
+                }
+                body_cpn.reborrow().fill_impl_block_generics(
+                    &parent_params,
+                    |generic_param_cpn, generic_param| {
+                        Self::encode_generic_param_def(generic_param, generic_param_cpn);
+                    },
+                );
+                if is_inline_const && !parent_clauses.is_empty() {
+                    body_cpn.reborrow().fill_impl_block_clauses(
+                        &parent_clauses,
+                        |clause_cpn, clause| {
+                            Self::encode_clause(enc_ctx, clause, clause_cpn);
+                        },
+                    );
+                }
             }
 
-            if !is_closure {
+            if !is_closure && !is_inline_const {
                 let hir_gens_cpn = body_cpn.reborrow().init_hir_generics();
                 let hir_gens = tcx
                     .hir_get_generics(def_id.expect_local())
@@ -1485,7 +1558,11 @@ use rustc_span::RemapPathScopeComponents;
 
             if !is_closure {
                 let contract_cpn = body_cpn.reborrow().init_contract();
-                let body_contract_span = crate::span_utils::body_contract_span(tcx, body);
+                let body_contract_span = if is_inline_const {
+                    crate::span_utils::inline_const_contract_span(tcx, body)
+                } else {
+                    crate::span_utils::body_contract_span(tcx, body)
+                };
                 let contract_annots = enc_ctx
                     .annots
                     .extract_if(|annot| {
@@ -1497,7 +1574,14 @@ use rustc_span::RemapPathScopeComponents;
 
             let local_decls_count = body.local_decls().len();
             
-            if !is_closure {
+            if is_inline_const {
+                Self::encode_ty(
+                    tcx,
+                    enc_ctx,
+                    body.return_ty(),
+                    body_cpn.reborrow().init_output(),
+                );
+            } else if !is_closure {
                 let polysig = tcx.fn_sig(def_id);
                 let sig0 = polysig.skip_binder();
                 let sig = sig0.skip_binder();
@@ -1638,7 +1722,11 @@ use rustc_span::RemapPathScopeComponents;
                 },
             );
 
-            Self::encode_visibility(tcx.visibility(def_id), body_cpn.reborrow().init_visibility());
+            if is_inline_const {
+                body_cpn.reborrow().init_visibility().set_restricted(());
+            } else {
+                Self::encode_visibility(tcx.visibility(def_id), body_cpn.reborrow().init_visibility());
+            }
         }
 
         fn encode_unsafety(us: hir::Safety, mut us_cpn: unsafety_cpn::Builder<'_>) {
@@ -1927,6 +2015,20 @@ use rustc_span::RemapPathScopeComponents;
             ty: ty::Ty<'tcx>,
             ty_cpn: ty_cpn::Builder<'_>,
         ) {
+            if let ty::TyKind::Alias(_, _) = ty.kind() {
+                use rustc_middle::ty::TypeVisitableExt;
+                if !ty.has_escaping_bound_vars() && !ty.has_free_regions() {
+                    let typing_env = match &enc_ctx.mode {
+                        EncKind::Body(body) => body.typing_env(tcx),
+                        _ => ty::TypingEnv::new(ty::ParamEnv::empty(), ty::TypingMode::PostAnalysis),
+                    };
+                    if let Ok(ty_norm) = tcx.try_normalize_erasing_regions(typing_env, ty::Unnormalized::new(ty)) {
+                        if ty_norm != ty && !ty_norm.has_erased_regions() {
+                            return Self::encode_ty(tcx, enc_ctx, ty_norm, ty_cpn);
+                        }
+                    }
+                }
+            }
             let mut ty_kind_cpn = ty_cpn.init_kind();
             match ty.kind() {
                 ty::TyKind::Bool => ty_kind_cpn.set_bool(()),
@@ -2858,11 +2960,60 @@ use rustc_span::RemapPathScopeComponents;
                         );
                         Self::encode_ty(tcx, enc_ctx, *ty, val_cpn.init_ty());
                     } else {
+                        let mut promoted_ref_info: Option<(String, ty::GenericArg<'tcx>)> = None;
+                        if let Some(prom_idx) = unevaluated_const.promoted {
+                            if unevaluated_const.def.is_local() {
+                                let promoted_bodies = tcx.promoted_mir(unevaluated_const.def);
+                                if let Some(prom_body) = promoted_bodies.get(prom_idx) {
+                                    if let Some(bb0) = prom_body.basic_blocks.get(mir::START_BLOCK) {
+                                        if let mir::TerminatorKind::Call { func, args, destination, target: Some(next_bb), .. } =
+                                            &bb0.terminator().kind
+                                        {
+                                            if args.is_empty() {
+                                                if let Some((callee_did, callee_args)) = func.const_fn_def() {
+                                                    let callee_path = tcx.def_path_str(callee_did);
+                                                    let tag = if callee_path == "core::mem::size_of" || callee_path == "std::mem::size_of" {
+                                                        Some("core::verifast::promoted_ref_size_of")
+                                                    } else if callee_path == "core::mem::align_of" || callee_path == "std::mem::align_of" {
+                                                        Some("core::verifast::promoted_ref_align_of")
+                                                    } else {
+                                                        None
+                                                    };
+                                                    if let (Some(tag), Some(bb1)) = (tag, prom_body.basic_blocks.get(*next_bb)) {
+                                                        let assigns_ref_to_ret = bb1.statements.iter().any(|st| {
+                                                            if let mir::StatementKind::Assign(assign) = &st.kind {
+                                                                let (lhs, rval) = &**assign;
+                                                                matches!(rval, mir::Rvalue::Ref(_, mir::BorrowKind::Shared, rhs) if *lhs == mir::Place::return_place() && *rhs == *destination)
+                                                            } else {
+                                                                false
+                                                            }
+                                                        }) && matches!(bb1.terminator().kind, mir::TerminatorKind::Return);
+                                                        if assigns_ref_to_ret && !callee_args.is_empty() {
+                                                            let inst_args = ty::EarlyBinder::bind(tcx, callee_args)
+                                                                .instantiate(tcx, unevaluated_const.args)
+                                                                .skip_normalization();
+                                                            promoted_ref_info = Some((tag.to_string(), inst_args[0]));
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
                         let mut unevaluated_cpn = const_cpn.init_unevaluated();
-                        unevaluated_cpn.set_def(tcx.def_path_str(unevaluated_const.def).as_str());
-                        unevaluated_cpn.fill_args(unevaluated_const.args, |arg_cpn, arg| {
-                            Self::encode_gen_arg(tcx, enc_ctx, arg, arg_cpn);
-                        });
+                        if let Some((def_tag, adt_arg)) = promoted_ref_info {
+                            unevaluated_cpn.set_def(def_tag.as_str());
+                            unevaluated_cpn.fill_args([adt_arg].into_iter(), |arg_cpn, arg| {
+                                Self::encode_gen_arg(tcx, enc_ctx, arg, arg_cpn);
+                            });
+                        } else {
+                            unevaluated_cpn.set_def(tcx.def_path_str(unevaluated_const.def).as_str());
+                            unevaluated_cpn.fill_args(unevaluated_const.args, |arg_cpn, arg| {
+                                Self::encode_gen_arg(tcx, enc_ctx, arg, arg_cpn);
+                            });
+                        }
                         Self::encode_ty(tcx, enc_ctx, *ty, unevaluated_cpn.init_ty());
                     }
                 }
@@ -3230,6 +3381,18 @@ mod span_utils {
             "Contract span for {:?} is {:?}",
             mir_body.source.instance, cspan
         );
+        cspan.data()
+    }
+
+
+    pub fn inline_const_contract_span<'tcx>(tcx: TyCtxt<'tcx>, mir_body: &mir::Body<'tcx>) -> SpanData {
+        let def_id = mir_body.source.def_id();
+        let hir_body = hir_utils::fn_body(tcx, def_id);
+        let body_span = get_hir_body_span(tcx, &hir_body, def_id);
+        let hir_id = tcx.local_def_id_to_hir_id(def_id.expect_local());
+        let parent_span = tcx.hir_span(tcx.parent_hir_id(hir_id));
+        let lo = if parent_span.lo() < body_span.lo() { parent_span.lo() } else { mir_body.span.lo() };
+        let cspan = body_span.with_lo(lo).with_hi(body_span.lo());
         cspan.data()
     }
 }

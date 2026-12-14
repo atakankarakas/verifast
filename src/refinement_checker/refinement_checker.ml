@@ -124,6 +124,7 @@ and ty =
 | Str
 | Array of ty * const_expr
 | Slice of ty
+| Alias of string * gen_arg list
 | Dyn of string (* trait def id *) (* `dyn T` *)
 and gen_arg =
   Lifetime of region
@@ -170,6 +171,7 @@ let rec string_of_ty = function
 | Str -> "Str"
 | Array (ty, size) -> Printf.sprintf "Array %s %s" (string_of_ty ty) (string_of_const_expr size)
 | Slice ty -> Printf.sprintf "Slice %s" (string_of_ty ty)
+| Alias (id, args) -> Printf.sprintf "Alias %s [%s]" id (String.concat "; " (List.map string_of_gen_arg args))
 | Dyn trait_def_id -> Printf.sprintf "Dyn %s" trait_def_id
 and string_of_gen_arg = function
   Lifetime region -> Printf.sprintf "Lifetime %s" (string_of_region region)
@@ -273,7 +275,7 @@ let rec decode_ty (genv: generic_env) (ty_cpn: Vf_mir_decoder.ty) =
   | CoroutineWitness -> failwith "TODO: CoroutineWitness"
   | Never -> Never
   | Tuple tys -> Tuple (List.map (decode_ty genv) tys)
-  | Alias _ -> failwith "TODO: Alias"
+  | Alias alias_ty -> Alias (alias_ty.def_id, List.map (decode_gen_arg genv) alias_ty.args)
   | Param param -> (try List.assoc param genv.types with Not_found -> failwith ("No such type parameter: " ^ param))
   | Bound -> failwith "TODO: Bound"
   | Placeholder -> failwith "TODO: Placeholder"
@@ -380,9 +382,6 @@ let eval_mir_const genv mir_const_cpn =
       begin match scalar_cpn with
         Int scalar_int_cpn -> ScalarInt (decode_scalar_int ty scalar_int_cpn)
       | Ptr {provenance; offset} ->
-        assert (offset = Stdint.Uint64.zero);
-        assert (provenance.immutable);
-        assert (provenance.shared_ref);
         match provenance.alloc with
           Function -> failwith "TODO: GlobalAlloc::Function"
         | VTable -> failwith "TODO: GlobalAlloc::VTable"
@@ -2378,7 +2377,8 @@ let check_body_refines_body bodies0 bodies1 def_path body0 body1 =
       | _ -> failwith (Printf.sprintf "The two functions have different kinds of generic parameters: %s and %s" (String.concat ", " (List.map fst generics0)) (String.concat ", " (List.map fst generics1)))
     in
     let {lifetimes=lifetimes0}, {lifetimes=lifetimes1} = iter [] [] [] [] [] [] lft_params0 lft_params1 in
-    iter lifetimes0 lifetimes1 [] [] [] [] generics0 generics1
+    let init_types = if body0.is_trait_fn && body1.is_trait_fn then [("Self", Param "Self")] else [] in
+    iter lifetimes0 lifetimes1 init_types init_types [] [] generics0 generics1
   in
   let clauses0 = body0.clauses in
   let clauses1 = body1.clauses in
