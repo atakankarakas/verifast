@@ -3426,7 +3426,9 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
       StaticLifetime -> true
     | GhostTypeParam tn | BoundedGhostTypeParam (tn, _) ->
       begin match Hashtbl.find_opt inferred_type_typeids obj with
-        Some (_, has_tparam, _) -> has_tparam tn
+        (* The placeholder typeid was created where tn may not have been in scope, but it is resolved in the
+           environment of the current statement as well (see resolve in typeid_of_core_core). *)
+        Some (_, has_tparam, _) -> has_tparam tn || List.mem_assoc (tn ^ "_typeid") !current_stmt_env
       | None -> true
       end
     | _ -> false
