@@ -88,4 +88,14 @@ if build_combo scratch-840-ours-combo-fix b669f6e0 "$TB" "$UB"; then
   run_pr 840 "$D840" "$UB"
   suite 840-rust "$TB/tests/rust" "$UB"
 fi
+# C. the tests that the fix commits add on their own PR heads, with the A build
+if [ -x "$UA/bin/verifast" ]; then
+  step "fix branches' tests with the A build"
+  mkdir -p /content/rfix/t && cd /content/rfix/t
+  for spec in wip/fix-1086-auto-close-targs:nested_array_points_to.rs wip/fix-1106-array-roundtrip:array_values.rs; do
+    br=${spec%%:*}; f=${spec#*:}
+    curl -fsSL "https://raw.githubusercontent.com/atakankarakas/verifast/$br/tests/rust/purely_unsafe/$f" -o "$f" || { echo "FETCH FAILED $spec"; continue; }
+    echo "## $br $f: $(PATH="$UA/bin:$VFDEPS/bin:$PATH" LD_LIBRARY_PATH="$VFDEPS/lib:$SYSROOT/lib" timeout 300 verifast "$f" 2>&1 | tail -n 1)"
+  done
+fi
 step "done"
