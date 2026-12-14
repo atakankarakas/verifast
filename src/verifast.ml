@@ -1075,7 +1075,7 @@ module VerifyProgram(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
             | _ -> true
           in
           match t with
-            StaticArrayType (elemTp, elemCount) when dialect <> Some Rust || !address_taken ->
+            StaticArrayType (elemTp, elemCount) when dialect <> Some Rust ->
             produce_object t
           | StaticArrayType (elemTp, elemCount) when !address_taken ->
             produce_object (RefType t)
