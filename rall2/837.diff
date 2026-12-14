@@ -1,0 +1,998 @@
+diff --git a/verifast-proofs/core/iter/adapters-negative/run_negative.sh b/verifast-proofs/core/iter/adapters-negative/run_negative.sh
+index a70fbf5be6a..7b906e30ba8 100755
+--- a/verifast-proofs/core/iter/adapters-negative/run_negative.sh
++++ b/verifast-proofs/core/iter/adapters-negative/run_negative.sh
+@@ -39,10 +39,12 @@ run_mutant() {
+   local tool="$2"     # verifast | refinement-checker
+   local rel_file="$3"
+   local py_mut="$4"
++  local expect="${5:-}"  # if set, the rejection must print this text
+ 
+   local work="$TMPDIR/$name"
+   mkdir -p "$work"
+   cp -r "$PROOF_DIR/original" "$PROOF_DIR/verified" "$work/"
++  cp "$PROOF_DIR/trusted-safe-trait-contracts.txt" "$work/"
+ 
+   python3 - "$work/$rel_file" "$py_mut" <<'PY'
+ import sys
+@@ -64,12 +66,22 @@ PY
+   local out="$work/out.log"
+   local rc=0
+   if [ "$tool" = "verifast" ]; then
+-    (cd "$work" && "$VERIFAST_BIN" -rustc_args "$RUSTC_ARGS" -extern_spec "std=verified/std_extra.rsspec" -skip_specless_fns -ignore_unwind_paths verified/lib.rs > "$out" 2>&1) || rc=$?
++    local trusted_args=()
++    local m
++    while read -r m; do
++      case "$m" in ''|'#'*) continue ;; esac
++      trusted_args+=(-trusted_safe_trait_contract "$m")
++    done < "$work/trusted-safe-trait-contracts.txt"
++    (cd "$work" && "$VERIFAST_BIN" -rustc_args "$RUSTC_ARGS" -extern_spec "std=verified/std_extra.rsspec" -skip_specless_fns -ignore_unwind_paths ${trusted_args[@]+"${trusted_args[@]}"} verified/lib.rs > "$out" 2>&1) || rc=$?
+   else
+     (cd "$work" && "$REFINEMENT_CHECKER_BIN" --rustc-args "$RUSTC_ARGS" original/lib.rs verified/lib.rs > "$out" 2>&1) || rc=$?
+   fi
+ 
+-  if [ "$rc" -ne 0 ]; then
++  if [ "$rc" -ne 0 ] && [ -n "$expect" ] && ! grep -qF -- "$expect" "$out"; then
++    echo "[FAIL - REJECTED FOR ANOTHER REASON (rc=$rc)] $name ($tool): expected \"$expect\""
++    grep -E "error:|ERROR:|Fatal error:|Failure|mismatch|not match|cannot|dead code" "$out" | head -n 3 | cut -c1-200
++    FAIL=$((FAIL + 1))
++  elif [ "$rc" -ne 0 ]; then
+     local reason
+     reason="$(grep -E "error:|ERROR:|Fatal error:|Failure|mismatch|not match|cannot|dead code" "$out" | head -n 1 | cut -c1-120)"
+     echo "[PASS - REJECTED (rc=$rc)] $name ($tool): $reason"
+@@ -310,6 +322,21 @@ assert src.count(old) >= 1
+ src = src.replace(old, new, 1)
+ '
+ 
++echo "=== LAYER 3: Explicit specs on safe methods of public traits (trusted-safe-trait-contracts.txt, 2 mutants) ==="
++
++run_mutant "T01_trusted_list_drop_next_back" "verifast" "trusted-safe-trait-contracts.txt" '
++old = "iter::DoubleEndedIterator::next_back\n"
++assert src.count(old) == 1
++src = src.replace(old, "", 1)
++' "-trusted_safe_trait_contract iter::DoubleEndedIterator::next_back to accept it"
++
++run_mutant "T02_unlisted_provided_method_spec" "verifast" "verified/lib.rs" '
++old = "    pub trait DoubleEndedIterator: Iterator {\n"
++new = old + "        fn vf_always_true(&self) -> bool\n        //@ req true;\n        //@ ens result == true;\n        {\n            true\n        }\n"
++assert src.count(old) == 1
++src = src.replace(old, new, 1)
++' "-trusted_safe_trait_contract iter::DoubleEndedIterator::vf_always_true to accept it"
++
+ echo ""
+ echo "============================================"
+ echo "NEGATIVE SUITE SUMMARY: $PASS passed (rejected), $FAIL failed"
+diff --git a/verifast-proofs/core/iter/adapters/README.md b/verifast-proofs/core/iter/adapters/README.md
+index e247c563c9d..bf3bad47efd 100644
+--- a/verifast-proofs/core/iter/adapters/README.md
++++ b/verifast-proofs/core/iter/adapters/README.md
+@@ -9,9 +9,9 @@
+   - **Arbitrary const generic `const N: usize`** (`ArrayChunks`, `Buffer`, `SpecNextChunk`, `Filter::next_chunk_dropless`, `FilterMap::next_chunk`)
+   - **Zero `assume(...)`, zero `assume_correct`, zero `#[verifast::trusted]`, zero `__VeriFast_wrapper`, zero `ignore_ref_creation`, zero bodyless lemmas in `verified/**/*.rs`**: VeriFast runs **without `-allow_assume`, without `-allow_dead_code`, and without `-allow_ignore_ref_creation`**
+   - **Zero VeriFast built-in stdlib patches:** VeriFast `26.10` `bin/rust/{prelude.rsspec,prelude_core.rsspec,aliasing.rsspec,rust_belt/*,std/lib.rsspec}` remain 100% unmodified (0 lines patched); crate-local external specs live in `verified/std_extra.rsspec` (582 lines)
+-  - **Zero custom `refinement-checker` inliners or ignored clauses:** `02-refinement-checker-upstream-fixes.patch` (+53/-7 lines) includes only upstream fixes (`#1062`, `#1076`, `#1083`, `#1087`), strict `TypeOutlives` checking, tuple reflexivity in `values_equal`, and a 1-line soundness hardening in `main.ml` so modified closures inside `#![feature(specialization)]` impls are always refinement-checked
++  - **Zero custom `refinement-checker` inliners or ignored clauses:** `02-refinement-checker-upstream-fixes.patch` (+53/-7 lines) consists of changes that are also in upstream VeriFast PRs (`#1048`, `#1062`, `#1063`, `#1076`, `#1083`, `#1087`), including strict `TypeOutlives` checking and tuple reflexivity in `values_equal`, plus two that are not proposed upstream yet (decoding `Alias` types such as `<I as Iterator>::Item`, and binding `Self` for trait methods), and a 1-line soundness hardening in `main.ml` so modified closures inside `#![feature(specialization)]` impls are always refinement-checked
+   - **Byte-identical `original/iter/adapters/*.rs` copies** (all 13 files, `diff` = 0 against `library/core/src/iter/adapters/`), checked mechanically by `verify.sh` and `refinement-checker` under **both `-C debug-assertions=on` and `-C debug-assertions=off`**
+-  - **31/31 automated negative soundness and anti-tampering mutants** in [`../adapters-negative/`](../adapters-negative/) wired into `verifast-proofs/check-verifast-proofs-negative.sh`
++  - **33/33 automated negative soundness and anti-tampering mutants** in [`../adapters-negative/`](../adapters-negative/) wired into `verifast-proofs/check-verifast-proofs-negative.sh`
+   - **Zero regressions** on `verifast-proofs/alloc/raw_vec/mod.rs` (1,690 statements + dual `refinement-checker`), `verifast-proofs/alloc/collections/linked_list.rs` (1,543 statements + `refinement-checker`), and `tests/rust/purely_unsafe/arrays.rs` (112 statements)
+ 
+ ---
+@@ -64,7 +64,7 @@ All 8 live unsafe random-access contracts enforce the strictly linear `TrustedRa
+ ## 2. Stdlib Soundness Findings
+ 
+ 1. **`rust-lang/rust#153803` (`Filter::next_chunk_dropless` and `FilterMap::next_chunk` with `N == 0`):** Both functions index `array.get_unchecked_mut(0)` before checking `initialized == N`, which is out-of-bounds UB if `N == 0`. Our specifications require `0 < N`, and negative mutant `M14_filter_next_chunk_n_zero_bug153803` demonstrates that VeriFast immediately rejects relaxing `0 < N` to `0 <= N`.
+-2. **`rust-lang/rust#161266` (`EvilIter`, custom `Iterator::try_for_each`):** Both `Filter::next_chunk_dropless` and `FilterMap::next_chunk` rely on `Iterator::try_for_each` halting once the closure returns `ControlFlow::Break(())`. Because `Iterator` is a safe trait, a hostile `try_for_each` override can trigger out-of-bounds writes. This assumption is isolated explicitly in `Iterator::try_for_each` in `verified/std_extra.rsspec`.
++2. **`rust-lang/rust#153803`, second case (`EvilIter`, custom `Iterator::try_for_each`):** Both `Filter::next_chunk_dropless` and `FilterMap::next_chunk` rely on `Iterator::try_for_each` halting once the closure returns `ControlFlow::Break(())`. Because `Iterator` is a safe trait, a hostile `try_for_each` override can trigger out-of-bounds writes. This assumption is isolated explicitly in `Iterator::try_for_each` in `verified/std_extra.rsspec`.
+ 3. **`rust-lang/rust#137255` (`ZipImpl::next_back` tail trimming):** Our strictly linear `tra_active` + `tra_slots` model tracks tail slots `[len..sz_a)` and `[len..sz_b)` and requires `DoubleEndedIterator::next_back` to consume `tra_slot(sz - 1)`, mechanically preventing double tail-trimming or double unchecked reads (verified by mutants `M10` and `M11`).
+ 4. **Private `Zip::spec_fold` (`!is_tra`):** `Zip::spec_fold` calls `self.a.next()`, which is sound only because module-private `trait SpecFold` is never reached for TRA-mode `Zip`s (`Zip::fold` routes TRA `Zip`s to `ZipImpl::fold`).
+ 
+diff --git a/verifast-proofs/core/iter/adapters/TRUSTED-BASE.md b/verifast-proofs/core/iter/adapters/TRUSTED-BASE.md
+index 7a2844b29f8..964ca04932e 100644
+--- a/verifast-proofs/core/iter/adapters/TRUSTED-BASE.md
++++ b/verifast-proofs/core/iter/adapters/TRUSTED-BASE.md
+@@ -7,7 +7,8 @@ This document provides a 1-to-1 audit of every tool patch, external specificatio
+ - **Zero `library/` runtime edits:** All 13 files in `original/iter/adapters/` (`array_chunks.rs`, `cloned.rs`, `copied.rs`, `enumerate.rs`, `filter.rs`, `filter_map.rs`, `fuse.rs`, `map.rs`, `map_windows.rs`, `skip.rs`, `step_by.rs`, `take.rs`, `zip.rs`) are byte-identical (`diff` = 0 lines) to `library/core/src/iter/adapters/`.
+ - **Zero VeriFast built-in stdlib patches:** `bin/rust/prelude.rsspec`, `bin/rust/prelude_core.rsspec`, `bin/rust/aliasing.rsspec`, `bin/rust/rust_belt/*`, and `bin/rust/std/lib.rsspec` from pinned official VeriFast `26.10` (`f76012fb518703b1d98e243ac4f487f16877cfcb`) are 100% unmodified (0 lines patched). All crate-local external specifications live in `verified/std_extra.rsspec` and are loaded via `-extern_spec std=verified/std_extra.rsspec`.
+ - **Zero `assume(...)`, zero `assume_correct`, zero `#[verifast::trusted]`, zero `__VeriFast_wrapper`, zero `ignore_ref_creation`, zero `-allow_assume`, zero `-allow_dead_code`:** VeriFast runs under both `-C debug-assertions=on` and `-C debug-assertions=off`.
+-- **Zero custom `refinement-checker` inliners or relaxations:** `02-refinement-checker-upstream-fixes.patch` contains only +53 / -7 lines (+1 line soundness hardening in `main.ml`, +44 / -7 in `refinement_checker.ml`, +8 in `stringifier.ml`) implementing upstream VeriFast fixes (`#1062`, `#1076`, `#1083`, `#1087`), strict `TypeOutlives` checking (0 ignored clauses), and tuple reflexivity in `values_equal`.
++- **Zero custom `refinement-checker` inliners or relaxations:** `02-refinement-checker-upstream-fixes.patch` contains only +53 / -7 lines (+1 line soundness hardening in `main.ml`, +44 / -7 in `refinement_checker.ml`, +8 in `stringifier.ml`) with changes that are also in upstream VeriFast PRs (`#1048`, `#1062`, `#1063`, `#1076`, `#1083`, `#1087`), including strict `TypeOutlives` checking (0 ignored clauses) and tuple reflexivity in `values_equal`, plus two that are not proposed upstream yet (`Alias` types and `Self` for trait methods, rows below).
++- **Every trusted spec of a safe method of a public trait is listed:** VeriFast rejects an explicit spec on a safe method of a public trait unless `trusted-safe-trait-contracts.txt` lists it (§3.4).
+ - **Zero bodyless lemmas inside `verified/**/*.rs`:** Every ghost lemma inside `verified/lib.rs` and all 13 `verified/iter/adapters/*.rs` files has a complete, machine-checked proof body.
+ 
+ ---
+@@ -22,18 +23,18 @@ Every single hunk in `02-refinement-checker-upstream-fixes.patch` is listed belo
+ |---|---|---|---|
+ | `src/refinement_checker/main.ml` | Closure own-snippet check in `bodies_are_identical` | +1/-0 | **Soundness hardening (upstream PR `verifast/verifast#1083`, strictly stronger than stock):** Stock `main.ml` checked closures by looking up `closure_parent_def_path` without `__1` disambiguation, causing closures inside `#![feature(specialization)]` impls (such as `ArrayChunks::SpecFold::fold__1::{closure#0}`) to compare against the unmodified default impl and skip refinement checking. Checking the closure's own source snippet ensures modified closures are always refinement-checked (verified by negative mutant `R02_closure_body_tamper`). |
+ | `src/refinement_checker/refinement_checker.ml` | `BranchConstExpr` + `decode_const_expr (Branch _)` | +3/-2 | Upstream PR `verifast/verifast#1076`. Decodes structured const valtrees (arrays/ADTs/tuples) element-wise for exact structural equality. |
+-| `src/refinement_checker/refinement_checker.ml` | `Alias` type variant + `decode_ty (Alias _)` | +3/-1 | Upstream PR `verifast/verifast#1062`. Replaces `failwith "TODO: Alias"` for `<I as Iterator>::Item`; compares `def_id` and decoded `args` for exact equality. |
+-| `src/refinement_checker/refinement_checker.ml` | `TyConstTerm` + `eval_mir_const (Ty _)` | +6/-1 | Upstream PR `verifast/verifast#1076`. Decodes const generic operands (`N`) through `genv` so both bodies must use the identical const generic parameter (verified by mutant `R05_const_generic_branch_tamper`). |
+-| `src/refinement_checker/refinement_checker.ml` | `Constant` operand decoding in `process_commands` | +1/-1 | Replaces `fallback "Constants"` with `eval_mir_const` so constant operands (such as `N` and string literals in `debug_assert!`) are compared symbolically (verified by mutant `R06_debug_assert_msg_tamper`). |
++| `src/refinement_checker/refinement_checker.ml` | `Alias` type variant + `decode_ty (Alias _)` | +3/-1 | Not proposed upstream yet. Replaces `failwith "TODO: Alias"` for `<I as Iterator>::Item`; compares `def_id` and decoded `args` for exact equality. |
++| `src/refinement_checker/refinement_checker.ml` | `TyConstTerm` + `eval_mir_const (Ty _)` | +6/-1 | Same change as upstream PR `verifast/verifast#1048`. Decodes const generic operands (`N`) through `genv` so both bodies must use the identical const generic parameter (verified by mutant `R05_const_generic_branch_tamper`). |
++| `src/refinement_checker/refinement_checker.ml` | `Constant` operand decoding in `process_commands` | +1/-1 | Same change as upstream PR `verifast/verifast#1048`. Replaces `fallback "Constants"` with `eval_mir_const` so constant operands (such as `N` and string literals in `debug_assert!`) are compared symbolically (verified by mutant `R06_debug_assert_msg_tamper`). |
+ | `src/refinement_checker/refinement_checker.ml` | `Tuple` structural recursion in `values_equal` | +2/-0 | Upstream PR `verifast/verifast#1083`. Restores reflexivity on `Tuple` terms containing `Address` elements (needed for `FnMut::call_mut` calls passing `(&local,)` tuple arguments). |
+ | `src/refinement_checker/refinement_checker.ml` | `ConstArgHasType` and `TypeOutlives` strict clause checking | +17/-1 | Upstream PRs `verifast/verifast#1076` and `#1083`. Strict `TypeOutlives` (`T: 'a`) equality checking on decoded type and lifetime. Keeps `if clauses0 <> [] \|\| clauses1 <> [] then failwith "Clause kind not supported"` strictly intact with zero ignored clauses (verified by mutant `R04_type_outlives_clause_tamper`). |
+-| `src/refinement_checker/refinement_checker.ml` | Bind `"Self"` for `is_trait_fn` | +2/-1 | Upstream PR `verifast/verifast#1083`. Required for checking default trait methods (`Iterator`, `DoubleEndedIterator`, `ExactSizeIterator`, `TrustedRandomAccessNoCoerce`) whose signatures reference `Self`. |
++| `src/refinement_checker/refinement_checker.ml` | Bind `"Self"` for `is_trait_fn` | +2/-1 | Not proposed upstream yet. Required for checking default trait methods (`Iterator`, `DoubleEndedIterator`, `ExactSizeIterator`, `TrustedRandomAccessNoCoerce`) whose signatures reference `Self`. |
+ | `src/refinement_checker/refinement_checker.ml` | `RawPtr` rvalue checking (`&raw const`/`&raw mut`) | +8/-1 | Upstream Issue `#1040` / PR `#1062`. Checks mutability equality and `check_place_refines_place` identically to `Rvalue::Ref`. |
+-| `src/refinement_checker/stringifier.ml` | `AddUnchecked..ShrUnchecked` and `AddWithOverflow..MulWithOverflow` | +8/-0 | Upstream PR `verifast/verifast#1087`. Diagnostic stringifier for unchecked and overflow-checking binary operators added to `vf_mir.capnp`. |
++| `src/refinement_checker/stringifier.ml` | `AddUnchecked..ShrUnchecked` and `AddWithOverflow..MulWithOverflow` | +8/-0 | Upstream PRs `verifast/verifast#1063` (unchecked operators) and `#1087` (overflow-checking operators). Diagnostic stringifier for unchecked and overflow-checking binary operators added to `vf_mir.capnp`. |
+ 
+ ---
+ 
+-## 3. 1-to-1 Audit of `01-verifast-frontend-and-core.patch` (+2,186 / -298 lines, 3,622 diff lines)
++## 3. 1-to-1 Audit of `01-verifast-frontend-and-core.patch` (+2,235 / -298 lines, 3,739 diff lines)
+ 
+ All changes target pinned VeriFast `26.10` (`f76012fb518703b1d98e243ac4f487f16877cfcb`) with zero regressions on existing `verify-rust-std` VeriFast proofs (`alloc/collections/linked_list.rs`: 1,543 statements + `refinement-checker`; `alloc/raw_vec/mod.rs`: 1,690 statements + dual `refinement-checker`) and `tests/rust/purely_unsafe/arrays.rs` (112 statements), and with no regressions in VeriFast's own test suites (§3.6). Changes fall into 6 upstream-PR-ready components:
+ 
+@@ -59,9 +60,29 @@ All changes target pinned VeriFast `26.10` (`f76012fb518703b1d98e243ac4f487f1687
+   - Standard core intrinsics/methods: `*const/*mut T::{cast, cast_init, cast_slice, byte_add}`, `[T]::{as_ptr, as_mut_ptr, get_unchecked_mut, reverse}`, array-to-slice `PointerCoercion(Unsize)`, `AddWithOverflow`/`SubWithOverflow`/`MulWithOverflow`, `AddUnchecked..ShrUnchecked`, `mem::needs_drop`, `SizedTypeProperties::{IS_ZST, LAYOUT, MAX_SLICE_LEN}`, `intrinsics::offset_of`, `MaybeUninit::uninit`, and `Drop` impls with renamed parameters (`fn drop(&mut self)`).
+   - Fat-pointer `_own_mono` fix and specialization dispatch (`fn_specializer`) preserving specialized impl bodies (`SpecTake`, `SpecFold`, `SpecNextChunk`, `ZipImpl`).
+ 
+-### 3.4 Sound Safe-Trait Contracts and Module-Private Traits (`vf_mir.capnp`, `vf_mir_exporter`, `vf_mir_translator.ml`)
+-- Emits `$safe_check` obligations for explicit contracts on `pub` trait methods (`Iterator::{next, size_hint}`, `DoubleEndedIterator::next_back`, `ZipImpl::{next, size_hint}`) with `safety_proof { ... }` support on `RequiredFn`, proving every explicit trait contract refines RustBelt's default safe contract.
+-- Exports `Trait.isPublic`: treats methods of module-private local traits (such as `trait SpecFold` in `zip.rs`) identically to module-private inherent functions (`body_vis = Restricted`) while enforcing `$safe_check` strictly on all `pub` traits and `pub` functions.
++### 3.4 Safe-Trait Contracts and Module-Private Traits (`vf_mir.capnp`, `vf_mir_exporter`, `vf_mir_translator.ml`, `verifast0.ml`, `rust_fe.ml`, `verifast.ml`)
++- Emits `$safe_check` obligations for explicit contracts on safe required methods (`Iterator::{next, size_hint}`, `DoubleEndedIterator::next_back`, `ZipImpl::{next, size_hint}`), with `safety_proof { ... }` support on `RequiredFn`. Each one proves that the explicit contract refines RustBelt's default safe contract, so that safe callers can call the method. Impls in this crate are checked against the explicit contract.
++- A provided method with an explicit contract and no `safety_proof` (`Iterator::{advance_by, by_ref, take, rev, next_chunk, try_for_each}`, `ExactSizeIterator::len`, `TrustedRandomAccessNoCoerce::size`) is verified against that contract, which is not checked against the default safe contract.
++- Exports `Trait.isPublic`: methods of module-private local traits (such as `trait SpecFold` in `zip.rs`) are treated like module-private inherent functions (`body_vis = Restricted`).
++
++#### Explicit specs on safe methods of public traits (`trusted-safe-trait-contracts.txt`)
++Callers that are generic over a trait use the explicit spec of its methods, but an implementation in another crate is only known to satisfy the default safe contract. So the patch accepts an explicit spec on a safe method of a public trait (a required method, or a provided method without `safety_proof`) only if the method is listed with the new option `-trusted_safe_trait_contract Trait::method` (`verifast0.ml`, passed through `verifast.ml` and `rust_fe.ml`), and rejects every other one. Traits that are private to the crate need no entry, since no other crate can implement them. `verify.sh` and the negative suite pass the entries of `trusted-safe-trait-contracts.txt`, and `verify.sh` rejects the option's name anywhere in `verified/`. Negative mutants `T01` (an entry removed) and `T02` (a new provided method whose spec, `result == true`, an override in another crate need not satisfy) check that VeriFast rejects unlisted specs. Upstream, verifast/verifast#1108 rejects explicit specs on safe required methods of exported safe traits; the list names each exception to that rule.
++
++Each entry is a trusted assumption about implementations in other crates. VeriFast does not check the reasons below.
++
++| Entry | Why the explicit spec holds for an implementation in another crate |
++|---|---|
++| `iter::Iterator::next` | Mode `next_plain`: the extra conjunct `upper_bound_step(<I>.iter_upper_bound(s0), <I>.iter_upper_bound(s1))` is `true` when `iter_upper_bound` is `none`, and `iter_upper_bound` is defined only for `Take` and `Zip` (§4, "`TrustedLen` remaining count"). Mode `next_counted(n)` needs `<I>.trusted_len_owned(t, s, n)`, which only `ZipImpl::size_hint` in mode `zip_hint_tl` produces, and only with `[_]trusted_len::<I>()` from the bound `I: TrustedLen`. `TrustedLen` is an `unsafe trait`, so an implementation that can reach this mode has promised its guarantee. |
++| `iter::Iterator::size_hint` | The extra conjunct `[_](<Self>.size_hint_post(...))` is a type predicate with no definition for a type of another crate. Read as `true`, the default contract implies the explicit one. Nothing is derived from `size_hint_post` for such a type. |
++| `iter::DoubleEndedIterator::next_back` | Without `is_tra`, as for `next` in mode `next_plain`. With `is_tra`, the precondition needs `tra_active` / `tra_slot` chunks. Only `open_tra_own` produces them, from a token that only the bound `I: TrustedRandomAccessNoCoerce` supplies, and that trait is `unsafe`. |
++| `iter::Iterator::advance_by` | The spec only moves ownership (`*self \|-> s0 &*& <Self>.own(t, s0)` in, `*self \|-> s1 &*& <Self>.own(t, s1)` out) and asks `0 <= n <= usize::MAX`, true for every `usize`. It follows from the default contract by the usual reborrow: borrow `*self` for a fresh lifetime, call, end the lifetime. |
++| `iter::Iterator::rev` | The same as the default contract. |
++| `iter::Iterator::take` | The extra conjunct `result.n == n` is about a `Take<Self>`. `Take`'s fields are private to `core`, and its only constructor is called from the default body of `Iterator::take`. An override of `take` in another crate can only get a `Take<Self>` by calling `take` on `Self`, which is the override itself. The verified code calls `take` only on `Rev<&mut I>`, whose `take` is the verified default body. |
++| `iter::Iterator::next_chunk` | The extra conjunct `upper_bound_chunk_res(<Self>.iter_upper_bound(s0), N, result)` is `true` when `iter_upper_bound` is `none`. `0 < N` in the precondition only restricts callers (§6 item 1). |
++| `iter::ExactSizeIterator::len` | As for `size_hint`: with `size_hint_post` read as `true`, `h` can be `(result, None)`, and `0 <= result <= usize::MAX` holds for every `usize`. |
++| `iter::adapters::zip::TrustedRandomAccessNoCoerce::size` | As for `len`. `TrustedRandomAccessNoCoerce` is also an `unsafe trait`. |
++| `iter::Iterator::try_for_each` | **Not true for every implementation:** an override can call the closure again after it returned `Break`. `Filter::next_chunk_dropless` and `FilterMap::next_chunk` in the standard library rely on it; this is the stdlib's own caveat (§6 item 2, `rust-lang/rust#153803`). |
++| `iter::Iterator::by_ref` | The same as the default contract: `<&'a mut Self>.own` in and out. The harness signature names the elided lifetime (`fn by_ref<'a>(&'a mut self) -> &'a mut Self`, in both `original/lib.rs` and `verified/lib.rs`) so that the spec can mention it, and the call in `ArrayChunks::next_back_remainder` passes it as a ghost argument (`by_ref/*@::<I, 'rem>@*/()`). An earlier spec, `ens result == self`, was false for an override that returns a different `&mut Self` (for example a leaked one); it was replaced. |
+ 
+ ### 3.5 Verified Closures and Unforgeable `closure_fn` Binding (`vf_mir_translator.ml`)
+ - Translates verified closure MIR bodies (`filter::next_chunk_dropless::{closure#0}`, `filter_map::next_chunk::{closure#0}`, `array_chunks::fold::{closure#0}`) as VeriFast functions and binds each constructed closure value to its verified body function pointer via `std::verifast::bind_closure` (`closure_fn<F>(f, fn_ptr)`), ensuring `Iterator::try_for_each` and `core::array::from_fn` invoke the exact symbolically verified closure body.
+@@ -131,9 +152,42 @@ All function specs directly reflect their documented contracts in `library/core/
+ ## 6. Real Stdlib Soundness Findings and Known Caveats
+ 
+ 1. **Real stdlib UB bug (`rust-lang/rust#153803`, `Filter::next_chunk_dropless` and `FilterMap::next_chunk` for `N == 0`):** Both functions call `array.get_unchecked_mut(0)` inside their `try_for_each` closures before checking `initialized == N`, which is immediate out-of-bounds UB when `N == 0`. Both functions therefore require `0 < int_of_const(typeid(N))` in their VeriFast precondition (in `core::iter::Iterator::next_chunk`, callers handle `N == 0` before calling these methods, or in `FilterMap::next_chunk` the bug exists directly at `N == 0`). Negative mutant `M14_filter_next_chunk_n_zero_bug153803` confirms that weakening `0 < N` to `0 <= N` causes VeriFast to reject the proof.
+-2. **Real stdlib soundness caveat (`rust-lang/rust#161266` / `EvilIter`, custom `Iterator::try_for_each`):** `Filter::next_chunk_dropless` and `FilterMap::next_chunk` rely on the inner iterator's `Iterator::try_for_each` stopping after the closure returns `ControlFlow::Break(())`. Because `Iterator` is a safe trait, a malicious user `impl Iterator` can override `try_for_each` to keep invoking the closure after `Break(())`, causing out-of-bounds writes into `[MaybeUninit<T>; N]`. Our `Iterator::try_for_each` spec in `verified/std_extra.rsspec` explicitly models the standard short-circuiting contract (`TryForEachFn`) and documents this stdlib soundness bug transparently.
++2. **Real stdlib soundness caveat (`rust-lang/rust#153803`, second case / `EvilIter`, custom `Iterator::try_for_each`):** `Filter::next_chunk_dropless` and `FilterMap::next_chunk` rely on the inner iterator's `Iterator::try_for_each` stopping after the closure returns `ControlFlow::Break(())`. Because `Iterator` is a safe trait, a malicious user `impl Iterator` can override `try_for_each` to keep invoking the closure after `Break(())`, causing out-of-bounds writes into `[MaybeUninit<T>; N]`. Our `Iterator::try_for_each` spec in `verified/std_extra.rsspec` explicitly models the standard short-circuiting contract (`TryForEachFn`) and documents this stdlib soundness bug transparently.
+ 3. **`ZipImpl::next_back` tail trimming (`rust-lang/rust#137255`):** When `A::MAY_HAVE_SIDE_EFFECT || B::MAY_HAVE_SIDE_EFFECT`, `ZipImpl::next_back` trims the longer inner iterator via `next_back()` before reading index `self.len`. Our linear `tra_active` model stores tail slots `[len..sz_a)` and `[len..sz_b)` inside `Zip_state` and requires `DoubleEndedIterator::next_back` to consume `tra_slot(sz - 1)`, mechanically proving each tail element is trimmed at most once.
+ 4. **Private `Zip::spec_fold` (`!is_tra` invariant):** `Zip::spec_fold` (on module-private `trait SpecFold`) calls `self.a.next()`, which is only valid when `Zip` has not entered TRA-active mode (`is_tra == false`). This is sound because `SpecFold` is private to `zip.rs` and `Zip::fold` dispatches TRA-mode `Zip`s to `ZipImpl::fold` instead.
+ 5. **Removed upstream targets (`verify-rust-std#687`):** `Cloned::next_unchecked` and `Map::next_unchecked` listed in `doc/src/challenges/0016-iter.md` were removed upstream from `library/core/src/iter/adapters/{cloned,map}.rs` prior to this repository snapshot; all 25 live targets (8 Part 1 + 17 Part 2) are verified.
+ 6. **`-ignore_unwind_paths` and target platform:** Matches existing `verify-rust-std` VeriFast proofs (`alloc/collections/linked_list.rs`, `alloc/raw_vec/mod.rs`). Panic-unwind paths are ignored under `-ignore_unwind_paths` (note that `FilterMap::next_chunk`'s `Guard::drop` body itself IS explicitly verified). Verified on `x86_64-unknown-linux-gnu` (`LP64`).
+ 7. **External crate harness (`original/lib.rs` / `verified/lib.rs`):** Because `core::iter::adapters` is compiled standalone against `libcore_noenum.rlib` (identical to nightly `core` except removing the duplicate `#[rustc_diagnostic_item = "Enumerate"]`), minimal crate-root trait/helper declarations live in `original/lib.rs` and `verified/lib.rs` (checked equal by `refinement-checker`).
++
++8. **Non-`pub` safe functions verified against their own contracts (§3.4).**
++   - For a safe body that is not `pub` (including methods of the module-private traits `SpecFold` and `SpecTake`), the patch checks the body against its contract, and checks calls that VeriFast verifies against the same contract. It does not check the contract against the one generated from the function's type, which stock VeriFast does for every safe function.
++   - 18 bodies use this. 10 of them are safe abstractions listed by Challenge 16, and for those the result holds under the precondition below, not for every caller that holds values of the parameter types.
++   - Kinds of extra precondition:
++     - **E**: none beyond what a caller holding the parameter types has after the standard opening of its `&mut` / `&` borrow (`*self |-> s &*& <S>.own(t, s)`, or `<S>.share`).
++     - **W**: a token that only the impl's bound supplies (`[_]trusted_random_access::<I>()` for `I: TrustedRandomAccessNoCoerce`, `[_]trusted_len::<A>()` for `A: TrustedLen`; both traits are `unsafe`).
++     - **B**: excludes `N == 0`, where `core` has UB (item 1, rust-lang/rust#153803).
++     - **I**: a module invariant that the type's other methods maintain.
++
++   | Body | Listed target | Kind | Call sites in `verified/` (verified = the enclosing function has a contract, so `-skip_specless_fns` does not skip it) |
++   |---|---|---|---|
++   | `ArrayChunks::next_back_remainder` (`array_chunks.rs:204`) | yes | E | `try_rfold` (`:182`), not verified |
++   | `<ArrayChunks as SpecFold>::fold`, TRA impl (`array_chunks.rs:332`) | yes | W | `Iterator::fold` (`:161`), not verified |
++   | `Filter::next_chunk_dropless` (`filter.rs:129`) | yes | B | named in the `const` block of `Filter::next_chunk`, not a call; not verified |
++   | `Buffer::as_array_ref` (`map_windows.rs:469`) | yes | I (`Buffer_shared`, derived from a full borrow by `Buffer_full_borrow_to_shared`) | `Buffer::clone` (`:686`), not verified |
++   | `Buffer::as_uninit_array_mut` (`map_windows.rs:504`) | yes | I (`0 < N`, `start <= N`); the postcondition gives raw points-to chunks, not an owned `&mut` | `Buffer::clone` (`:686`), not verified |
++   | `Buffer::push` (`map_windows.rs:533`) | yes | E | `MapWindowsInner::next_window` (`:422`), not verified |
++   | `StepBy::original_step` (`step_by.rs:238`) | yes | E | 8 sites in `step_by.rs` (`spec_next`, `spec_nth`, `spec_fold`, ...), not verified |
++   | `<Take as SpecTake>::spec_fold` (`take.rs:438`) | yes | W | `Take::fold` (`:251`), not verified |
++   | `<Take as SpecTake>::spec_for_each` (`take.rs:490`) | yes | W | `Take::for_each` (`:256`), not verified |
++   | `<Zip as SpecFold>::spec_fold`, `TrustedLen` impl (`zip.rs:1203`) | yes | W, I (`is_tra == false`, item 4) | `Zip::fold` (`:480`), not verified |
++   | `forget` (`lib.rs:109`, harness) | no | none (`req true`) | `FilterMap::next_chunk` (`filter_map.rs:430`), verified |
++   | `iter_next_chunk_inner` (`lib.rs:692`, harness) | no | E, B | `next_chunk` (`lib.rs:1088`), verified; `iter_next_chunk` (`lib.rs:689`), not verified |
++   | `try_for_each_adapter` (`lib.rs:1372`, harness) | no | closure protocol (`is_TryForEachFn`) | `try_for_each` (`lib.rs:1122`), verified |
++   | `ArrayChunks::new` (`array_chunks.rs:74`) | no | E | none in `verified/` |
++   | `Buffer::buffer_ptr` (`map_windows.rs:452`) | no | I | `as_array_ref` (`:492`) |
++   | `Buffer::buffer_mut_ptr` (`map_windows.rs:461`) | no | I | `as_uninit_array_mut` (`:526`), `push` (`:543`), `Drop::drop` (`:720`, verified) |
++   | `Take::new` (`take.rs:132`) | no | E | `Iterator::take` (`lib.rs:1052`), verified |
++   | `Zip::super_nth` (`zip.rs:225`) | no | E | `nth` (`:756`), verified; `ZipImpl::nth` default (`:405`), not verified |
++
++   - Where a call site is not verified, VeriFast does not check that it meets the precondition. For E and W this follows from the caller's types and bounds. For B it is the `core` bug of item 1. For I it rests on the module's own maintenance of the invariant, which this proof does not check at those call sites.
++   - Upstream VeriFast has no such rule. Kind E bodies could instead carry a `safety_proof` that opens the borrow. W, B and I bodies could not be checked against the generated contract at all, because those preconditions do not follow from the parameter types.
+diff --git a/verifast-proofs/core/iter/adapters/original/lib.rs b/verifast-proofs/core/iter/adapters/original/lib.rs
+index d0f5f4ee652..3098959d3fc 100644
+--- a/verifast-proofs/core/iter/adapters/original/lib.rs
++++ b/verifast-proofs/core/iter/adapters/original/lib.rs
+@@ -399,7 +399,7 @@ pub mod iter {
+             self.next()
+         }
+ 
+-        fn by_ref(&mut self) -> &mut Self
++        fn by_ref<'a>(&'a mut self) -> &'a mut Self
+         where
+             Self: Sized,
+         {
+diff --git a/verifast-proofs/core/iter/adapters/trusted-safe-trait-contracts.txt b/verifast-proofs/core/iter/adapters/trusted-safe-trait-contracts.txt
+new file mode 100644
+index 00000000000..77e5fb499e0
+--- /dev/null
++++ b/verifast-proofs/core/iter/adapters/trusted-safe-trait-contracts.txt
+@@ -0,0 +1,19 @@
++# Safe methods of public traits whose explicit spec VeriFast accepts as a
++# trusted assumption, passed as `-trusted_safe_trait_contract <name>` by
++# verify.sh and by the negative suite. Callers that are generic over the trait
++# use the explicit spec, but an implementation in another crate is only known
++# to satisfy the generated spec. TRUSTED-BASE.md, section "Explicit specs on
++# safe methods of public traits", gives the reason each one holds for such
++# implementations. Any other explicit spec on a safe method of a public trait
++# is rejected by VeriFast.
++iter::Iterator::next
++iter::Iterator::size_hint
++iter::DoubleEndedIterator::next_back
++iter::Iterator::advance_by
++iter::Iterator::by_ref
++iter::Iterator::take
++iter::Iterator::rev
++iter::Iterator::next_chunk
++iter::Iterator::try_for_each
++iter::ExactSizeIterator::len
++iter::adapters::zip::TrustedRandomAccessNoCoerce::size
+diff --git a/verifast-proofs/core/iter/adapters/verifast-patches/01-verifast-frontend-and-core.patch b/verifast-proofs/core/iter/adapters/verifast-patches/01-verifast-frontend-and-core.patch
+index b37c21475e3..fd4dc4482cc 100644
+--- a/verifast-proofs/core/iter/adapters/verifast-patches/01-verifast-frontend-and-core.patch
++++ b/verifast-proofs/core/iter/adapters/verifast-patches/01-verifast-frontend-and-core.patch
+@@ -188,6 +188,66 @@ index 959ce64..a4f9a77 100644
+  | TypePredDef (l, tparams, te, predName, rhs) ->
+    C ("TypePredDef", [
+      of_loc l;
++diff --git a/src/frontend/verifast0.ml b/src/frontend/verifast0.ml
++index 65c5bc0..1ce2b18 100644
++--- a/src/frontend/verifast0.ml
+++++ b/src/frontend/verifast0.ml
++@@ -335,6 +335,7 @@ type _ vfparam =
++ | Vfparam_skip_specless_fns: bool vfparam (* Skip verification of functions for which the user did not provide a precondition and postcondition. This is the default behavior for C, C++ and Java but not for Rust. *)
++ | Vfparam_ignore_ref_creation: bool vfparam
++ | Vfparam_ignore_unwind_paths: bool vfparam (* In Rust, ignore control flow paths due to stack unwinding after a panic. *)
+++| Vfparam_trusted_safe_trait_contracts: string list vfparam (* In Rust, the safe methods of public safe traits whose explicit spec is trusted to hold for implementations in other crates. *)
++ 
++ let cast_vfarg: type t1 t2. t1 vfparam -> t1 -> t2 vfparam -> t2 option = fun p0 a0 p ->
++   (* if Obj.magic p0 = Obj.magic p then Some (Obj.magic a0) else None *)
++@@ -358,6 +359,7 @@ let cast_vfarg: type t1 t2. t1 vfparam -> t1 -> t2 vfparam -> t2 option = fun p0
++   | Vfparam_skip_specless_fns, Vfparam_skip_specless_fns -> Some a0
++   | Vfparam_ignore_ref_creation, Vfparam_ignore_ref_creation -> Some a0
++   | Vfparam_ignore_unwind_paths, Vfparam_ignore_unwind_paths -> Some a0
+++  | Vfparam_trusted_safe_trait_contracts, Vfparam_trusted_safe_trait_contracts -> Some a0
++   | _ -> None
++ 
++ type _ vfparam_info =
++@@ -390,6 +392,7 @@ let vfparam_info_of: type a. a vfparam -> a vfparam_info = function
++ | Vfparam_skip_specless_fns -> BoolParam
++ | Vfparam_ignore_ref_creation -> BoolParam
++ | Vfparam_ignore_unwind_paths -> BoolParam
+++| Vfparam_trusted_safe_trait_contracts -> string_list_param
++ 
++ let default_vfarg: type ta. ta vfparam -> ta = fun p ->
++   match vfparam_info_of p with
++@@ -423,6 +426,7 @@ let vfparams = [
++   "skip_specless_fns", (Vfparam Vfparam_skip_specless_fns, "Skip verification of functions for which the user did not provide a precondition and postcondition. This is the default behavior for C, C++ and Java but not for Rust.");
++   "ignore_ref_creation", (Vfparam Vfparam_ignore_ref_creation, "In Rust, treat &E or &mut E like &raw E. This is unsound!");
++   "ignore_unwind_paths", (Vfparam Vfparam_ignore_unwind_paths, "In Rust, ignore control flow paths due to stack unwinding after a panic. This is sound only when compiling with -C panic=abort.");
+++  "trusted_safe_trait_contract", (Vfparam Vfparam_trusted_safe_trait_contracts, "In Rust, accept the explicit spec of the safe method `Trait::method` of a public safe trait, given as `-trusted_safe_trait_contract Trait::method`. Callers that are generic over the trait use that spec, but an implementation in another crate is only known to satisfy the generated spec, so each listed method is a trusted assumption.");
++ ]
++ 
++ type vfbinding = Vfbinding: 'a vfparam * 'a -> vfbinding
++diff --git a/src/rust_frontend/rust_fe.ml b/src/rust_frontend/rust_fe.ml
++index 4b412fc..cafefe4 100644
++--- a/src/rust_frontend/rust_fe.ml
+++++ b/src/rust_frontend/rust_fe.ml
++@@ -8,6 +8,7 @@ module type RUST_FE_ARGS = sig
++   val allow_ignore_ref_creation : bool
++   val ignore_ref_creation : bool
++   val ignore_unwind_paths : bool
+++  val trusted_safe_trait_contracts : string list
++   val rocq_writer : Rocq_writer.rocq_writer
++ end
++ 
++diff --git a/src/rust_frontend/rust_fe.mli b/src/rust_frontend/rust_fe.mli
++index 692e943..bb5235d 100644
++--- a/src/rust_frontend/rust_fe.mli
+++++ b/src/rust_frontend/rust_fe.mli
++@@ -9,6 +9,7 @@ module type RUST_FE_ARGS =
++     val allow_ignore_ref_creation : bool
++     val ignore_ref_creation : bool
++     val ignore_unwind_paths : bool
+++    val trusted_safe_trait_contracts : string list
++     val rocq_writer : Rocq_writer.rocq_writer
++   end
++ module Make :
+ diff --git a/src/rust_frontend/vf_mir/vf_mir.capnp b/src/rust_frontend/vf_mir/vf_mir.capnp
+ index 9e81d09..093498b 100644
+ --- a/src/rust_frontend/vf_mir/vf_mir.capnp
+@@ -693,7 +753,7 @@ index e27eee3..dbe5d83 100644
+      match cs with
+        NonghostCallersOnlyClause::cs -> true, cs
+ diff --git a/src/rust_frontend/vf_mir_translator/vf_mir_translator.ml b/src/rust_frontend/vf_mir_translator/vf_mir_translator.ml
+-index 4e237a6..89097f3 100644
++index 4e237a6..608946e 100644
+ --- a/src/rust_frontend/vf_mir_translator/vf_mir_translator.ml
+ +++ b/src/rust_frontend/vf_mir_translator/vf_mir_translator.ml
+ @@ -217,7 +217,7 @@ module Mir = struct
+@@ -714,7 +774,15 @@ index 4e237a6..89097f3 100644
+      def : Ast.decl;
+      aux_decls : Ast.decl list;
+      full_bor_content : Ast.decl option;
+-@@ -412,10 +414,12 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -333,6 +335,7 @@ module type VF_MIR_TRANSLATOR_ARGS = sig
++   val allow_ignore_ref_creation : bool
++   val ignore_ref_creation : bool
++   val ignore_unwind_paths : bool
+++  val trusted_safe_trait_contracts : string list
++   val rocq_writer : Rocq_writer.rocq_writer
++ end
++ 
++@@ -412,10 +415,12 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+        Rust_parser.flatten_module_decls loc []
+          [ Ast.ModuleDecl (loc, crateName, [], ds) ]
+      in
+@@ -728,7 +796,7 @@ index 4e237a6..89097f3 100644
+          decls )
+      in
+      [ header ]
+-@@ -571,6 +575,8 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -571,6 +576,8 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+      | "'<erased>" -> Ast.InferredTypeExpr loc
+      | x -> Ast.IdentTypeExpr (loc, None, x)
+  
+@@ -737,7 +805,7 @@ index 4e237a6..89097f3 100644
+    let translate_region_expr loc (reg_cpn : D.region) =
+      vf_ty_arg_of_region loc reg_cpn.id
+  
+-@@ -777,8 +783,64 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -777,8 +784,64 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+          "std::" ^ String.sub name 6 (String.length name - 6)
+        else name
+  
+@@ -803,7 +871,7 @@ index 4e237a6..89097f3 100644
+  
+    let rec translate_adt_ty (adt_ty_cpn : D.ty_kind_adt_ty) (loc : Ast.loc) =
+      let open AdtTyRd in
+-@@ -1092,15 +1154,14 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -1092,15 +1155,14 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+      let alias_name = String.sub def_id (def_id_separator + 1) (String.length def_id - def_id_separator - 1) in
+      let vf_ty = ProjectionTypeExpr (loc, self_ty.vf_ty, trait_name, vf_targs, alias_name) in
+      let size = SizeofExpr (loc, TypeExpr vf_ty) in
+@@ -823,7 +891,7 @@ index 4e237a6..89097f3 100644
+      in
+      let points_to tid l vid_op =
+        let* pat = RustBelt.Aux.vid_op_to_var_pat vid_op loc in
+-@@ -1809,20 +1870,45 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -1809,20 +1871,45 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+      let* elem_ty_info = translate_ty elem_ty_cpn loc in
+      let elem_ty = elem_ty_info.vf_ty in
+      let len_cpn = array_ty_cpn.size in
+@@ -879,7 +947,7 @@ index 4e237a6..89097f3 100644
+      in
+      let points_to tid l vid_op =
+        let* pat = RustBelt.Aux.vid_op_to_var_pat vid_op loc in
+-@@ -1830,18 +1916,7 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -1830,18 +1917,7 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+      in
+      let interp =
+        RustBelt.
+@@ -899,7 +967,7 @@ index 4e237a6..89097f3 100644
+      in
+      Ok { Mir.vf_ty; interp }
+  
+-@@ -1895,10 +1970,18 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -1895,10 +1971,18 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+      | FnDef fn_def_ty_cpn -> translate_fn_def_ty fn_def_ty_cpn loc
+      | FnPtr fn_ptr_ty_cpn -> translate_fn_ptr_ty fn_ptr_ty_cpn loc
+      | Dynamic _ -> Ast.static_error loc "Dynamic types are not yet supported" None
+@@ -922,7 +990,7 @@ index 4e237a6..89097f3 100644
+      | CoroutineClosure ->
+          Ast.static_error loc "Coroutine closure types are not yet supported"
+            None
+-@@ -1982,6 +2065,9 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -1982,6 +2066,9 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+      let translate_local_decl_id (local_decl_id_cpn : LocalDeclIdRd.t) =
+        translate_local_decl_id_ (LocalDeclIdRd.name_get local_decl_id_cpn)
+      
+@@ -932,7 +1000,7 @@ index 4e237a6..89097f3 100644
+      let translate_local_decl (local_decl_cpn : LocalDeclRd.t) =
+        let open LocalDeclRd in
+        let mutability_cpn = mutability_get local_decl_cpn in
+-@@ -1991,6 +2077,12 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -1991,6 +2078,12 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+        let src_info_cpn = source_info_get local_decl_cpn in
+        let* { Mir.span = loc; Mir.scope } = translate_source_info src_info_cpn in
+        let ty_cpn = ty_get local_decl_cpn |> D.decode_ty in
+@@ -945,7 +1013,7 @@ index 4e237a6..89097f3 100644
+        Rocq_writer.rocq_print_tuple TranslatorArgs.rocq_writer begin fun () ->
+          Rocq_writer.rocq_print_tuple_element TranslatorArgs.rocq_writer begin fun () ->
+            Rocq_writer.rocq_print_string_literal TranslatorArgs.rocq_writer id
+-@@ -2169,6 +2261,12 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -2169,6 +2262,12 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+            | _ -> failwith "Todo: ConstValue::ZeroSized")
+        | Slice _ -> failwith "Todo: ConstValue::Slice"
+  
+@@ -958,7 +1026,7 @@ index 4e237a6..89097f3 100644
+      let translate_mir_ty_const (ty_const_cpn : VfMirRd.MirConst.TyData.t)
+          (loc : Ast.loc) =
+        let open VfMirRd.MirConst.TyData in
+-@@ -2179,7 +2277,36 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -2179,7 +2278,36 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+        | `FnDef fn_def_ty_cpn -> Ok (`TrTypedConstantFn fn_def_ty_cpn)
+        | `Int _ | `Uint _ | `Bool ->
+            let const_cpn = const_get ty_const_cpn in
+@@ -996,7 +1064,7 @@ index 4e237a6..89097f3 100644
+            Ok (`TrTypedConstantScalar e)
+        | _ -> failwith "Todo: Constant of unsupported type"
+  
+-@@ -2216,13 +2343,15 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -2216,13 +2344,15 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+        | Unevaluated _ ->
+          let Unevaluated {def; args; ty} = D.decode_mir_const constant_kind_cpn in
+          let* args = ListAux.try_map (fun arg -> translate_generic_arg arg loc) args in
+@@ -1016,7 +1084,7 @@ index 4e237a6..89097f3 100644
+          | _ ->
+            let* ty_info = translate_decoded_ty ty loc in
+            let expr = Ast.CallExpr (loc, "std::verifast::unevaluated_constant", [ty_info.vf_ty], [], [], Static) in
+-@@ -2328,7 +2457,7 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -2328,7 +2458,7 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+            Constant {const = Val {ty = {kind = FnDef { id = { name }; substs }}}} ->
+              Printf.printf "%s\n" (String.concat ", " (List.map (fun arg -> string_of_generic_arg (decode_generic_arg arg)) substs));
+              List.exists
+@@ -1025,7 +1093,7 @@ index 4e237a6..89097f3 100644
+                substs
+          | _ -> false
+        in
+-@@ -2457,6 +2586,7 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -2457,6 +2587,7 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+                        (`TrFnCallRExpr
+                          "Invalid (generic) arg(s) for std::ptr::mut_ptr::<impl \
+                           *mut T>::is_null"))
+@@ -1033,7 +1101,7 @@ index 4e237a6..89097f3 100644
+              | "std::ptr::mut_ptr::<impl *const T>::cast"
+              | "std::ptr::mut_ptr::<impl *mut T>::cast" ->
+                  let [ _; Mir.GenArgType gen_arg_ty_info ], [ arg_cpn ] =
+-@@ -2470,6 +2600,18 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -2470,6 +2601,18 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+                           ( fn_loc,
+                             PtrTypeExpr (fn_loc, gen_arg_ty_info.vf_ty),
+                             arg )) )
+@@ -1052,7 +1120,7 @@ index 4e237a6..89097f3 100644
+              (* `p.cast_slice(n)` is defined as `slice_from_raw_parts_mut(p, n)`. *)
+              | "std::ptr::const_ptr::<impl *const T>::cast_slice"
+              | "std::ptr::mut_ptr::<impl *mut T>::cast_slice" ->
+-@@ -2539,6 +2681,35 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -2539,6 +2682,35 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+                        (`TrFnCallRExpr
+                          (Printf.sprintf "Invalid (generic) arg(s) for %s"
+                             fn_name)))
+@@ -1088,7 +1156,7 @@ index 4e237a6..89097f3 100644
+              | "std::ptr::const_ptr::<impl *const T>::sub"
+              | "std::ptr::mut_ptr::<impl *mut T>::sub" -> (
+                  match (substs, args_cpn) with
+-@@ -2613,7 +2784,62 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -2613,7 +2785,62 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+                  Ok
+                    ( tmp_rvalue_binders,
+                      FnCallResult (CastExpr (fn_loc, PtrTypeExpr (fn_loc, ManifestTypeExpr (fn_loc, Int (Unsigned, FixedWidthRank 0))), arg)) )
+@@ -1152,7 +1220,7 @@ index 4e237a6..89097f3 100644
+                  let [ Mir.GenArgType gen_arg_ty_info; _ ] = substs in
+                  let [ arg ] = args in
+                  Ok
+-@@ -2943,9 +3169,51 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -2943,9 +3170,51 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+                           Static ));
+                  ] )
+            in
+@@ -1207,7 +1275,7 @@ index 4e237a6..89097f3 100644
+                    Ast.ExprStmt
+                      (CallExpr
+                         ( loc,
+-@@ -2955,7 +3223,9 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -2955,7 +3224,9 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+                           [ LitPat (AddressOf (loc, place)) ],
+                           Static ));
+                  ]
+@@ -1218,7 +1286,7 @@ index 4e237a6..89097f3 100644
+                Mir.GotoTerminator (loc, target),
+                [ target ] )
+        | Assert assert_data_cpn ->
+-@@ -3016,22 +3286,32 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -3016,22 +3287,32 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+      let translate_bin_op (bin_op_cpn : BinOpRd.t) =
+        let open BinOpRd in
+        match get bin_op_cpn with
+@@ -1267,7 +1335,7 @@ index 4e237a6..89097f3 100644
+        | Offset -> failwith "Todo: BinOp::Offset"
+        | Undefined _ -> Error (`TrBinOp "Unknown binary operator")
+  
+-@@ -3088,8 +3368,25 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -3088,8 +3369,25 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+            let substs_cpn = gen_args_get_list adt_data_cpn in
+            let fields = fields_get_list adt_data_cpn |> List.map D.decode_aggregate_kind_adt_data_field_info in
+            Ok Mir.(AggKindAdt { adt_kind; adt_name; variant_name; fields })
+@@ -1295,7 +1363,7 @@ index 4e237a6..89097f3 100644
+        | Coroutine -> failwith "Todo: AggregateKind::Coroutine"
+        | CoroutineClosure -> failwith "Todo: AggregateKind::CoroutineClosure"
+        | RawPtr -> failwith "Todo: AggregateKind::RawPtr"
+-@@ -3129,27 +3426,48 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -3129,27 +3427,48 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+            in
+            Ok (`TrRvalueAggregate init_stmts_builder)
+        | AggKindTuple ->
+@@ -1361,7 +1429,7 @@ index 4e237a6..89097f3 100644
+            let init_stmts_builder (_lhs_place, _lhs_place_is_mutable) =
+              tmp_rvalue_binders
+            in
+-@@ -3178,6 +3496,22 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -3178,6 +3497,22 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+                in
+                Ok (`TrRvalueAggregate init_stmts_builder)
+            | Union -> failwith "Todo: Unsupported Adt kind for aggregate"
+@@ -1384,7 +1452,7 @@ index 4e237a6..89097f3 100644
+            | Struct ->
+                if List.length operands_cpn <> List.length fields then
+                  Error
+-@@ -3226,8 +3560,44 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -3226,8 +3561,44 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+            let* operand = translate_operand operand_cpn loc in
+            tr_operand operand
+        | Repeat repeat_data_cpn ->
+@@ -1431,7 +1499,7 @@ index 4e237a6..89097f3 100644
+        | Ref ref_data_cpn ->
+            let open RefData in
+            let region_cpn = region_get ref_data_cpn in
+-@@ -3242,6 +3612,12 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -3242,6 +3613,12 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+              ||
+              not place_is_mutable && place_does_not_need_drop
+              ||
+@@ -1444,7 +1512,7 @@ index 4e237a6..89097f3 100644
+              (* ignore &mut E for now *)
+              if TranslatorArgs.ignore_ref_creation then true
+              else
+-@@ -3267,8 +3643,28 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -3267,8 +3644,28 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+                    true
+                | [] -> false
+            in
+@@ -1474,7 +1542,7 @@ index 4e237a6..89097f3 100644
+            else
+              let place_ty =
+                decode_ty (D.decode_ty (place_ty_get ref_data_cpn))
+-@@ -3307,7 +3703,7 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -3307,7 +3704,7 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+                    fn_name,
+                    [],
+                    [],
+@@ -1483,7 +1551,7 @@ index 4e237a6..89097f3 100644
+                    Static )
+              in
+              let expr =
+-@@ -3374,8 +3770,60 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -3374,8 +3771,60 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+              in
+              Ok (`TrRvalueExpr e)
+            | _ ->
+@@ -1545,7 +1613,7 @@ index 4e237a6..89097f3 100644
+            match operand with
+            | `TrOperandCopy expr
+            | `TrOperandMove (expr, _ (*place_is_mutable*))
+-@@ -3573,23 +4021,38 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -3573,23 +4022,38 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+                        Ast.Var (loc, tmp_vl),
+                        Ast.Var (loc, tmp_vr) )
+                in
+@@ -1594,7 +1662,7 @@ index 4e237a6..89097f3 100644
+                          loc,
+                          ref [] )
+                    in
+-@@ -4092,7 +4555,7 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -4092,7 +4556,7 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+            let* place, place_is_mutable = translate_place place_cpn loc in
+            match place with
+            | Ast.Var ((*loc*) _, id) -> Ok (Mir.VdiiPlace { id })
+@@ -1603,7 +1671,7 @@ index 4e237a6..89097f3 100644
+        | Const constant_cpn -> Ok Mir.VdiiConstant
+        | Undefined _ ->
+            Error (`TrVarDebugInfoContents "Unknown variable debug info kind")
+-@@ -4508,28 +4971,66 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -4508,28 +4972,66 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+                      [],
+                      Static ) )))
+      in
+@@ -1692,7 +1760,7 @@ index 4e237a6..89097f3 100644
+      let tid = Ast.Var (limpl, "_t") in
+      let (Some post) =
+        AstAux.list_to_sep_conj
+-@@ -4569,6 +5070,7 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -4569,6 +5071,7 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+                         [ LitPat (Var (limpl, "self")) ],
+                         Static )) )))
+      in
+@@ -1700,11 +1768,33 @@ index 4e237a6..89097f3 100644
+      Ok (pre, Rust_parser.mk_outcome_post limpl post post)
+  
+    (** makes the mappings used for substituting the MIR level local declaration ids with names closer to variables surface name *)
+-@@ -4704,6 +5206,114 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -4704,6 +5207,136 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+      let* loc = translate_span_data span_cpn in
+      Ok (params, loc)
+  
+ +  let private_local_traits : (string, unit) Hashtbl.t = Hashtbl.create 32
+++
+++  (* Callers that are generic over a trait use the explicit spec of a safe
+++     method of the trait, but an implementation in another crate is only known
+++     to satisfy the generated spec. So an explicit spec on a safe method of a
+++     public trait is accepted only if the method is listed with
+++     -trusted_safe_trait_contract, which makes the spec a trusted assumption.
+++     Other crates cannot implement a trait that is private to this crate. *)
+++  let untrusted_safe_trait_contract (trait_name : string) (fn_name : string) =
+++    let trait_name = canonicalize_item_name trait_name in
+++    let qname = trait_name ^ "::" ^ fn_name in
+++    if Hashtbl.mem private_local_traits trait_name
+++       || List.mem qname Args.trusted_safe_trait_contracts
+++    then None
+++    else
+++      Some
+++        (Printf.sprintf
+++           "The explicit spec on the safe method %s is used by callers that \
+++            are generic over its trait, but an implementation in another \
+++            crate is only known to satisfy the generated spec. Pass \
+++            -trusted_safe_trait_contract %s to accept it as a trusted \
+++            assumption."
+++           qname qname)
+ +  let safe_trait_req_explicit_contracts :
+ +      (string, string list * Ast.type_expr * (Ast.asn * (string * Ast.asn))) Hashtbl.t =
+ +    Hashtbl.create 8
+@@ -1815,7 +1905,7 @@ index 4e237a6..89097f3 100644
+    let translate_trait_required_fn (adt_defs : Mir.adt_def_tr list)
+        (trait_name : string) (required_fn_cpn : TraitRd.RequiredFn.t) =
+      let open TraitRd.RequiredFn in
+-@@ -4722,32 +5332,67 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -4722,32 +5355,70 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+      let contract = contract_get_list required_fn_cpn in
+      let* annots = ListAux.try_map translate_annotation contract in
+      let annots = List.map translate_annot_to_vf_parser_inp annots in
+@@ -1865,6 +1955,9 @@ index 4e237a6..89097f3 100644
+          in
+ -        Ok ((false, (None, None), Some contract, false), false))
+ +        if contract <> [] then (
+++          (match untrusted_safe_trait_contract trait_name name with
+++           | Some msg -> raise (Ast.StaticError (loc, msg, None))
+++           | None -> ());
+ +          let parsed = VfMirAnnotParser.parse_func_contract loc annots in
+ +          let ((_, _, explicit_pre_post, _), _) = parsed in
+ +          (match explicit_pre_post with
+@@ -1896,7 +1989,7 @@ index 4e237a6..89097f3 100644
+      in
+      if assume_correct then
+        Ast.static_error loc
+-@@ -4760,11 +5405,35 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -4760,11 +5431,35 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+              (Ast.type_expr_loc ret_ty, "fn_outcome", [ ret_ty ]),
+            pre_post )
+      in
+@@ -1933,7 +2026,7 @@ index 4e237a6..89097f3 100644
+            Some ret_ty,
+            Printf.sprintf "%s::%s" trait_name name,
+            vf_param_decls,
+-@@ -4776,7 +5445,52 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -4776,7 +5471,52 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+            (*virtual*) false,
+            (*overrides*) [] )
+      in
+@@ -1987,7 +2080,7 @@ index 4e237a6..89097f3 100644
+  
+    let translate_ty_alias_decl (ty_alias_cpn : VfMirStub.Reader.TyAlias.t) =
+      let open VfMirStub.Reader.TyAlias in
+-@@ -4789,6 +5503,8 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -4789,6 +5529,8 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+    let translate_trait (adt_defs : Mir.adt_def_tr list)
+        (skip_specless_fns : bool) (trait_cpn : TraitRd.t) =
+      let name = TraitRd.name_get trait_cpn in
+@@ -1996,7 +2089,7 @@ index 4e237a6..89097f3 100644
+      let* required_fns =
+        CapnpAux.ind_list_get_list (TraitRd.required_fns_get trait_cpn)
+      in
+-@@ -4801,7 +5517,32 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -4801,7 +5543,32 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+                      (TraitRd.RequiredFn.contract_get required_fn_cpn)))
+        else required_fns
+      in
+@@ -2030,7 +2123,7 @@ index 4e237a6..89097f3 100644
+  
+    let decode_clause (clause_cpn : D.clause) =
+      match clause_cpn with
+-@@ -4954,23 +5695,38 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -4954,23 +5721,38 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+        Rocq_writer.rocq_suppress_output Args.rocq_writer @@ fun () ->
+        ListAux.try_map translate_var_debug_info vdis_cpn
+      in
+@@ -2076,7 +2169,7 @@ index 4e237a6..89097f3 100644
+          let impl_block_gens = impl_block_generics_get_list body_cpn |> List.map translate_generic_param_def in
+          let hir_gens_cpn = hir_generics_get body_cpn in
+          let* gens, gens_loc = translate_hir_generics hir_gens_cpn in
+-@@ -4985,7 +5741,80 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -4985,7 +5767,80 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+                List.mem name early_bound_generic_param_names)
+              gens
+          in
+@@ -2158,7 +2251,7 @@ index 4e237a6..89097f3 100644
+          let vf_tparams = List.map (fun (name, _) -> name) gens in
+          let* primed_lft_param_names =
+            ListAux.try_filter_map
+-@@ -5000,16 +5829,82 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -5000,16 +5855,82 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+            if is_trait_fn_get body_cpn then "Self" :: vf_tparams else vf_tparams
+          in
+          let clauses =
+@@ -2246,7 +2339,7 @@ index 4e237a6..89097f3 100644
+                 | _ -> [])
+          in
+          let* projection_clause_stmts =
+-@@ -5023,14 +5918,29 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -5023,14 +5944,29 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+                 | `Outlives (r1, r2) -> [ (r1, r2) ]
+                 | _ -> [])
+          in
+@@ -2278,7 +2371,7 @@ index 4e237a6..89097f3 100644
+          Rocq_writer.rocq_print_big_record_field Args.rocq_writer "output" begin fun () ->
+            Rocq_writer.rocq_print_data Args.rocq_writer Vf_mir_rocq.rocq_print_ty output
+          end;
+-@@ -5094,8 +6004,35 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -5094,8 +6030,51 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+          let contract_cpn = contract_get body_cpn in
+          let* contract_loc, contract_opt = translate_contract contract_cpn in
+          let* is_unsafe = translate_unsafety @@ unsafety_get @@ body_cpn in
+@@ -2308,6 +2401,22 @@ index 4e237a6..89097f3 100644
+ +                  && not (is_drop_fn_get body_cpn)
+ +                  && (is_private_trait_impl_fn
+ +                      || not (Hashtbl.mem trait_impl_fn_info def_path))))
+++        in
+++        let* () =
+++          if is_trait_fn_get body_cpn && is_private_helper_with_contract
+++             && not is_unsafe
+++          then (
+++            let c = canonicalize_item_name def_path in
+++            match String.rindex_opt c ':' with
+++            | Some i when i >= 2 -> (
+++                match
+++                  untrusted_safe_trait_contract (String.sub c 0 (i - 1))
+++                    (String.sub c (i + 1) (String.length c - i - 1))
+++                with
+++                | Some msg -> Error (`TrBodyFailed (contract_loc, msg))
+++                | None -> Ok ())
+++            | _ -> Ok ())
+++          else Ok ()
+ +        in
+          let* contract_template_opt, contract =
+ -          if is_unsafe then
+@@ -2315,7 +2424,7 @@ index 4e237a6..89097f3 100644
+              let* contract =
+                Option.to_result
+                  ~none:
+-@@ -5104,6 +6041,14 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -5104,6 +6083,14 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+                        "User should provide contract for unsafe functions" ))
+                  contract_opt
+              in
+@@ -2330,7 +2439,7 @@ index 4e237a6..89097f3 100644
+              Ok (None, contract)
+            else
+              (*safe function*)
+-@@ -5138,17 +6083,38 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -5138,17 +6125,38 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+                  in
+                  gen_drop_contract body_tr_defs_ctx.adt_defs self_ty
+                    self_ty_targs self_lft_args fn_sig_loc
+@@ -2375,7 +2484,7 @@ index 4e237a6..89097f3 100644
+              | Some contract -> Ok (Some contract_template, contract)
+          in
+          let span_cpn = span_get body_cpn in
+-@@ -5161,6 +6127,49 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -5161,6 +6169,49 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+                  (terminates : bool) ) =
+              contract
+            in
+@@ -2425,7 +2534,7 @@ index 4e237a6..89097f3 100644
+            Ast.Func
+              ( loc,
+                Ast.Regular,
+-@@ -5231,6 +6240,8 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -5231,6 +6282,8 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+                let body_sig = mk_fn_decl contract_template None in
+                Some (split_name, body_sig)
+          in
+@@ -2434,7 +2543,7 @@ index 4e237a6..89097f3 100644
+          Ok
+            ( body_sig_opt,
+              (split_name, body),
+-@@ -5599,6 +6610,8 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -5599,6 +6652,8 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+      let init_for_fd ({ name = f; ty; vis; loc = l } : Mir.field_def_tr) =
+        let e =
+          match ty.vf_ty with
+@@ -2443,7 +2552,7 @@ index 4e237a6..89097f3 100644
+          | PtrTypeExpr (_, _) | RustRefTypeExpr (_, _, _, _) ->
+              CastExpr
+                ( l,
+-@@ -7501,6 +8514,12 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -7501,6 +8556,12 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+                 tparams;
+                 lft_params;
+                 fds_no_zst;
+@@ -2456,7 +2565,7 @@ index 4e237a6..89097f3 100644
+                 def;
+                 aux_decls = aux_decls @ aux_decls';
+                 full_bor_content;
+-@@ -7629,7 +8648,7 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -7629,7 +8690,7 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+      | Param x, _ -> (
+          match List.assoc_opt x env.type_env with
+          | None -> Some { env with type_env = (x, ty2) :: env.type_env }
+@@ -2465,7 +2574,7 @@ index 4e237a6..89097f3 100644
+      | Bool, Bool -> Some env
+      | Never, Never -> Some env
+      | Int intTy1, Int intTy2 -> if intTy1 = intTy2 then Some env else None
+-@@ -7653,10 +8672,12 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -7653,10 +8714,12 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+      trait_impls
+      |> Util.flatmap
+           (fun { of_trait; gen_args; self_ty; generics; clauses; items } ->
+@@ -2479,7 +2588,7 @@ index 4e237a6..89097f3 100644
+                      D.trait_impl_item)
+                  ->
+                    let trait_fn_name =
+-@@ -7710,21 +8731,158 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -7710,21 +8773,158 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+                    in
+                    (canonicalize_item_name trait_fn_name, specializer)))
+  
+@@ -2644,7 +2753,7 @@ index 4e237a6..89097f3 100644
+               [] (* DerefMut is safe *))
+             else if of_trait = "std::clone::Clone" then []
+               (* clone is safe *)
+-@@ -8031,6 +9189,8 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -8031,6 +9231,8 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+        in
+        let fn_specialisations_table = Hashtbl.create 10 in
+        Hashtbl.add_seq fn_specialisations_table (List.to_seq fn_specialisations);
+@@ -2653,7 +2762,7 @@ index 4e237a6..89097f3 100644
+        let fn_specializer trait_fn substs =
+          let trait_fn = canonicalize_item_name trait_fn in
+          let rec iter = function
+-@@ -8038,7 +9198,12 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -8038,7 +9240,12 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+          | f::fs ->
+            match f substs with
+              None -> iter fs
+@@ -2667,7 +2776,7 @@ index 4e237a6..89097f3 100644
+          in
+          iter (Hashtbl.find_all fn_specialisations_table trait_fn)
+        in
+-@@ -8082,30 +9247,100 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -8082,30 +9289,100 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+        let* traits_cpn =
+          CapnpAux.ind_list_get_list (VfMirRd.VfMir.traits_get vf_mir_cpn)
+        in
+@@ -2776,7 +2885,7 @@ index 4e237a6..89097f3 100644
+        let body_tr_defs_ctx =
+          { adt_defs; directives = vf_mir_translator_directives; fn_specializer }
+        in
+-@@ -8128,8 +9363,11 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -8128,8 +9405,11 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+        let body_decls = AstAux.sort_decls_lexically body_decls in
+        let traits_and_body_decls = traits_decls @ List.map snd body_decls in
+        let debug_infos = VF0.DbgInfoRustFe debug_infos in
+@@ -2789,7 +2898,7 @@ index 4e237a6..89097f3 100644
+        in
+        (* Hack: for structs, functions, and other item-likes inside modules we
+           currently generate toplevel VF declarations with paths as names. However, to properly resolve names inside those declarations,
+-@@ -8140,6 +9378,7 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
++@@ -8140,6 +9420,7 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
+            (modularize_decl module_imports_map)
+            (ty_alias_decls @ traits_decls @ trait_impl_prototypes @ adt_decls @ aux_decls
+           @ adts_full_bor_content_preds @ adts_proof_obligs)
+@@ -2798,7 +2907,7 @@ index 4e237a6..89097f3 100644
+          @ List.map
+              (modularize_fn_decl module_imports_map)
+ diff --git a/src/verifast.ml b/src/verifast.ml
+-index 2b64679..a9224f1 100644
++index 2b64679..013ca18 100644
+ --- a/src/verifast.ml
+ +++ b/src/verifast.ml
+ @@ -173,6 +173,7 @@ module VerifyProgram(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
+@@ -2953,6 +3062,14 @@ index 2b64679..a9224f1 100644
+        in
+        let cont h tenv env =
+          produce_consumed_lifetime_token_chunks h $. fun h ->
++@@ -4365,6 +4395,7 @@ Qed.
++             let allow_ignore_ref_creation = allow_ignore_ref_creation
++             let ignore_ref_creation = Vfbindings.get Vfparam_ignore_ref_creation vfbindings
++             let ignore_unwind_paths = Vfbindings.get Vfparam_ignore_unwind_paths vfbindings
+++            let trusted_safe_trait_contracts = Vfbindings.get Vfparam_trusted_safe_trait_contracts vfbindings
++             let rocq_writer = rocq_writer
++           end
++         )
+ diff --git a/src/verifast1.ml b/src/verifast1.ml
+ index e0bff63..b346f0f 100644
+ --- a/src/verifast1.ml
+diff --git a/verifast-proofs/core/iter/adapters/verified/iter/adapters/array_chunks.rs b/verifast-proofs/core/iter/adapters/verified/iter/adapters/array_chunks.rs
+index 62e714a5488..1eab2fb061a 100644
+--- a/verifast-proofs/core/iter/adapters/verified/iter/adapters/array_chunks.rs
++++ b/verifast-proofs/core/iter/adapters/verified/iter/adapters/array_chunks.rs
+@@ -252,7 +252,7 @@ where
+             // SAFETY: `unwrap_err` always succeeds because x % N < N for all x.
+             remainder = unsafe {
+                 self.iter
+-                    .by_ref()
++                    .by_ref/*@::<I, 'rem>@*/()
+                     .rev/*@::<&'rem mut I>@*/()
+                     .take/*@::<iter::Rev<&'rem mut I>>@*/(rem)
+                     .next_chunk()
+diff --git a/verifast-proofs/core/iter/adapters/verified/lib.rs b/verifast-proofs/core/iter/adapters/verified/lib.rs
+index e2cb18bb5c3..d079924a679 100644
+--- a/verifast-proofs/core/iter/adapters/verified/lib.rs
++++ b/verifast-proofs/core/iter/adapters/verified/lib.rs
+@@ -1024,12 +1024,12 @@ pub mod iter {
+             self.next()
+         }
+ 
+-        fn by_ref(&mut self) -> &mut Self
++        fn by_ref<'a>(&'a mut self) -> &'a mut Self
+         where
+             Self: Sized,
+-        //@ req true;
+-        //@ ens result == self;
+-        //@ on_unwind_ens false;
++        //@ req thread_token(?t) &*& [?q]lifetime_token('a) &*& <&'a mut Self>.own(t, self);
++        //@ ens thread_token(t) &*& [q]lifetime_token('a) &*& <&'a mut Self>.own(t, result);
++        //@ on_unwind_ens thread_token(t) &*& [q]lifetime_token('a);
+         {
+             self
+         }
+diff --git a/verifast-proofs/core/iter/adapters/verify.sh b/verifast-proofs/core/iter/adapters/verify.sh
+index 8c9725ba031..69777a39b18 100755
+--- a/verifast-proofs/core/iter/adapters/verify.sh
++++ b/verifast-proofs/core/iter/adapters/verify.sh
+@@ -42,7 +42,7 @@ done
+ echo "OK: All ${#ADAPTER_FILES[@]} files in original/iter/adapters/ are byte-identical to library/core/src/iter/adapters/."
+ 
+ echo "=== 2. Checking zero forbidden directives / zero assume(...) / zero bodyless lemmas in verified/ ==="
+-if grep -rnE 'assume_correct|__VeriFast_wrapper|#\[verifast::trusted\]|ignore_ref_creation|allow_ignore_ref_creation|-allow_assume|-allow_dead_code' verified/; then
++if grep -rnE 'assume_correct|__VeriFast_wrapper|#\[verifast::trusted\]|ignore_ref_creation|allow_ignore_ref_creation|-allow_assume|-allow_dead_code|trusted_safe_trait_contract' verified/; then
+   echo "ERROR: Forbidden directive found in verified/!" >&2
+   exit 1
+ fi
+@@ -73,6 +73,14 @@ REFINEMENT_CHECKER_BIN="$VF_CH16_HOME/bin/refinement-checker"
+ export PATH="$VF_CH16_HOME/bin:$PATH"
+ export LD_LIBRARY_PATH="$VF_CH16_HOME/bin${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+ 
++# Explicit specs on safe methods of public traits that are trusted to hold for
++# implementations in other crates (see trusted-safe-trait-contracts.txt).
++TRUSTED_TRAIT_CONTRACT_ARGS=()
++while read -r m; do
++  case "$m" in ''|'#'*) continue ;; esac
++  TRUSTED_TRAIT_CONTRACT_ARGS+=(-trusted_safe_trait_contract "$m")
++done < "$SCRIPT_DIR/trusted-safe-trait-contracts.txt"
++
+ TOOLCHAIN="${VF_RUST_TOOLCHAIN:-nightly-2026-09-25}"
+ export RUSTUP_TOOLCHAIN="$TOOLCHAIN"
+ RUSTC="$(rustup which --toolchain "$TOOLCHAIN" rustc)"
+@@ -89,7 +97,7 @@ trap 'rm -f "$TMPLOG"' EXIT
+ for DBG in on off; do
+   RUSTC_ARGS="$BASE_RUSTC_ARGS -C debug-assertions=$DBG"
+   echo "=== 4. Running VeriFast (WITHOUT -allow_assume / -allow_dead_code, -C debug-assertions=$DBG) ==="
+-  "$VERIFAST_BIN" -verbose 1 -rustc_args "$RUSTC_ARGS" -extern_spec "std=verified/std_extra.rsspec" -skip_specless_fns -ignore_unwind_paths verified/lib.rs > "$TMPLOG" 2>&1 || {
++  "$VERIFAST_BIN" -verbose 1 -rustc_args "$RUSTC_ARGS" -extern_spec "std=verified/std_extra.rsspec" -skip_specless_fns -ignore_unwind_paths "${TRUSTED_TRAIT_CONTRACT_ARGS[@]}" verified/lib.rs > "$TMPLOG" 2>&1 || {
+     if grep -q "error:\|dead code" "$TMPLOG"; then
+       grep -n -C 4 "error:\|dead code" "$TMPLOG" | head -n 80 >&2
+     else
