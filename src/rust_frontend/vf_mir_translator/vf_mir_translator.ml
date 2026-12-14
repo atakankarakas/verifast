@@ -7714,7 +7714,26 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
   let compute_trait_impl_prototypes (adt_defs : Mir.adt_def_tr list)
       body_module_paths traits_and_body_decls trait_impls =
     trait_impls
-    |> Util.flatmap (fun { loc = limpl; of_trait; self_ty; items } ->
+    |> Util.flatmap (fun { loc = limpl; of_trait; gen_args; self_ty; items } ->
+           (* The impl's self type: a struct, or (if [self_ty] is empty) a primitive type, taken from the first generic
+              argument of the impl's trait reference. *)
+           let self_type =
+             if self_ty <> "" then Some (Ast.StructType (self_ty, []))
+             else
+               match gen_args with
+               | { kind = D.Type t } :: _ -> (
+                   match translate_decoded_ty t limpl with
+                   | Ok tr -> (
+                       match tr.vf_ty with
+                       | Ast.ManifestTypeExpr (_, t) -> Some t
+                       | _ -> None)
+                   | Error _ -> None
+                   | exception Ast.StaticError _ -> None)
+               | _ -> None
+           in
+           match self_type with
+           | None -> []
+           | Some self_type ->
            let item_def_ids =
              List.map (fun ({ name; def_id } : D.trait_impl_item) -> (name, def_id)) items
            in
@@ -7746,7 +7765,10 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
                       | Some module_path ->
                           let split_name = TrName.split_def_path module_path item_def_path in
                           (Some split_name, snd split_name)
-                      | None -> (None, Printf.sprintf "<%s as %s>::%s" self_ty of_trait item)
+                      | None ->
+                          ( None,
+                            if self_ty <> "" then Printf.sprintf "<%s as %s>::%s" self_ty of_trait item
+                            else item_def_path )
                     in
                     match
                       traits_and_body_decls
@@ -7771,13 +7793,13 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
                                    ( lf,
                                      Ast.TypeExpr
                                        (Ast.ManifestTypeExpr
-                                          (lf, Ast.StructType (self_ty, []))) )
+                                          (lf, self_type)) )
                                in
                                let pre =
                                  Ast.LetTypeAsn
                                    ( lf,
                                      "Self",
-                                     Ast.StructType (self_ty, []),
+                                     self_type,
                                      Ast.Sep
                                        ( lf,
                                          MatchAsn
