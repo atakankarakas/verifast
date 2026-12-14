@@ -2154,6 +2154,28 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
                 tr1 = tr2 && an1 = an2 && eq_up_to_lfts b1 b2 && List.length as1 = List.length as2 && List.for_all2 eq_up_to_lfts as1 as2
             | a, b -> a = b
           in
+          (* The lookup below ignores the lifetimes of references, which MIR erases. Bind the inference
+             variables for those lifetimes in the projection's trait arguments to the bound's lifetimes, so that
+             the trait arguments get the bound's type, and the same typeid, as unify_strict would have done. *)
+          let rec bind_inferred_lfts t1 t2 =
+            let rec deref t =
+              match t with
+                InferredType (_, {contents = EqConstraint t'}) -> deref t'
+              | _ -> t
+            in
+            match deref t1, deref t2 with
+              RustRefType (l1, _, a1), RustRefType (l2, _, a2) ->
+              begin match deref l1, deref l2 with
+                InferredType _, _ -> ()
+              | l1, InferredType (_, ({contents = Unconstrained} as r)) -> r := EqConstraint l1
+              | _ -> ()
+              end;
+              bind_inferred_lfts a1 a2
+            | StructType (_, ts1), StructType (_, ts2) | InductiveType (_, ts1), InductiveType (_, ts2) when List.length ts1 = List.length ts2 ->
+              List.iter2 bind_inferred_lfts ts1 ts2
+            | PtrType a1, PtrType a2 | Slice a1, Slice a2 | StaticArrayType (a1, _), StaticArrayType (a2, _) -> bind_inferred_lfts a1 a2
+            | _ -> ()
+          in
           let found =
             List.find_opt
               (fun ((tr, tas, an), _) ->
@@ -2163,7 +2185,7 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
               eqs
           in
           begin match found with
-            Some (_, t) -> t
+            Some ((_, tas, _), t) -> List.iter2 bind_inferred_lfts tas traitArgs; t
           | None ->
           (* MIR bodies have their lifetimes erased, so the trait arguments of a projection such as
              <F as FnOnce<(S<'_>,)>>::Output at a call site may contain inference variables. If exactly
