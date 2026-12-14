@@ -8878,7 +8878,7 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
     | Param x, _ -> (
         match List.assoc_opt x env.type_env with
         | None -> Some { env with type_env = (x, ty2) :: env.type_env }
-        | Some ty1' -> match_types env ty1' ty2)
+        | Some ty1' -> if ty1' = ty2 then Some env else None)
     | Bool, Bool -> Some env
     | Never, Never -> Some env
     | Int intTy1, Int intTy2 -> if intTy1 = intTy2 then Some env else None
