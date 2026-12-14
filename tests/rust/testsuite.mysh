@@ -36,11 +36,19 @@ cd purely_unsafe
   verifast enum_discr.rs
   verifast -ignore_unwind_paths leftpad.rs
   verifast arrays.rs
+  verifast -extern_spec std=extern_spec_std.rsspec extern_spec_std.rs
+  verifast -ignore_unwind_paths place_index.rs
+  verifast -allow_should_fail -allow_dead_code field_ptr_provenance_soundness.rs
+  verifast array_to_slice.rs
+  verifast array_values.rs
   verifast -allow_assume std_thread.rs
   verifast -allow_should_fail -allow_dead_code nonmut_let_immut.rs
   verifast struct_exprs.rs
+  verifast -ignore_unwind_paths box_deref_through_ref.rs
   verifast scalars.rs
+  verifast -extern_spec std=extern_spec_prim_impls.rsspec extern_spec_prim_impls.rs
   verifast -ignore_unwind_paths alloc.rs
+  verifast -ignore_unwind_paths reborrow_imm_local_ref.rs
   verifast -ignore_unwind_paths reverse.rs
   begin_sequential
     verifast -ignore_unwind_paths -emit_rocq trivialest_reverse.rs
@@ -54,9 +62,11 @@ cd purely_unsafe
   end_sequential
   verifast trivialer_reverse.rs
   verifast trivial_reverse.rs
+  verifast impl_trait_params.rs
   verifast simple_reverse.rs
   verifast -ignore_unwind_paths account.rs
   verifast -ignore_unwind_paths account_value.rs
+  verifast -ignore_unwind_paths struct_local_values.rs
   verifast -ignore_unwind_paths point_value.rs
   verifast -ignore_unwind_paths account_with_box.rs
   verifast -ignore_unwind_paths deque_i32.rs
@@ -70,6 +80,7 @@ cd purely_unsafe
   verifast pred_fam.rs
   verifast -ignore_unwind_paths -allow_assume tree3.rs
   verifast generic_structs.rs
+  verifast -ignore_unwind_paths -ignore_ref_creation -extern_spec std=array_index_range_to.rsspec array_index_range_to.rs
   verifast -ignore_ref_creation str.rs
   verifast -ignore_ref_creation -allow_should_fail -allow_dead_code str_chars.rs
   verifast -ignore_unwind_paths -target LP64 -ignore_ref_creation -extern ../unverified/platform httpd.rs
@@ -88,6 +99,7 @@ cd purely_unsafe
   verifast -ignore_unwind_paths -target LP64 -ignore_ref_creation -extern ../unverified/platform atomics_example.rs
   verifast -ignore_unwind_paths -ignore_ref_creation -disable_overflow_check type_projections.rs
   verifast -ignore_unwind_paths -ignore_ref_creation -disable_overflow_check type_projections_no_std.rs
+  verifast -ignore_unwind_paths fnonce_projection_lifetime.rs
   verifast for-range.rs
   verifast -rustc_args "--edition 2021" assert_with_msg.rs
 cd ..
@@ -139,6 +151,7 @@ cd safe_abstraction
     refinement-checker --rustc-args "--edition 2021 --cfg test" orig/lib.rs verified/lib.rs
   cd ..
   verifast -ignore_unwind_paths -skip_specless_fns -allow_assume btree_node.rs
+  verifast send_impl_instantiation.rs
   # TODO: verifast -skip_specless_fns -ignore_unwind_paths -allow_assume atomic.rs
   cd raw_vec
     verifast -ignore_unwind_paths -skip_specless_fns -allow_assume verified/lib.rs

@@ -2125,7 +2125,12 @@ use rustc_span::RemapPathScopeComponents;
         ) {
             //debug!("Encoding SourceInfo {:?}", src_info);
             let span_cpn = src_info_cpn.reborrow().init_span();
-            Self::encode_span_data(tcx, &src_info.span.data(), span_cpn);
+            let span = if src_info.span.from_expansion() {
+                src_info.span.source_callsite()
+            } else {
+                src_info.span
+            };
+            Self::encode_span_data(tcx, &span.data(), span_cpn);
         }
 
         fn encode_statement_kind(
@@ -2530,6 +2535,9 @@ use rustc_span::RemapPathScopeComponents;
                     assert!(drop.is_none());
                     let mut drop_data_cpn = terminator_kind_cpn.init_drop();
                     Self::encode_place(enc_ctx, place, drop_data_cpn.reborrow().init_place());
+                    let typing_env = enc_ctx.body().typing_env(tcx);
+                    let place_ty = place.ty(&enc_ctx.body().local_decls, tcx);
+                    drop_data_cpn.set_place_does_not_need_drop(!place_ty.ty.needs_drop(tcx, typing_env));
                     Self::encode_basic_block_id(*target, drop_data_cpn.reborrow().init_target());
                     Self::encode_unwind_action(unwind, drop_data_cpn.reborrow().init_unwind_action());
                 }
@@ -2977,8 +2985,14 @@ use rustc_span::RemapPathScopeComponents;
                      */
                     PlaceKind::Other
                 }
-                mir::ProjectionElem::Index(_) => {
-                    place_elm_cpn.set_index(());
+                mir::ProjectionElem::Index(local) => {
+                    let mut idx_data_cpn = place_elm_cpn.init_index();
+                    Self::encode_local_decl_id(*local, idx_data_cpn.reborrow().init_local());
+                    let elem_ty = match ty.kind() {
+                        ty::TyKind::Slice(elem) | ty::TyKind::Array(elem, _) => *elem,
+                        _ => ty,
+                    };
+                    Self::encode_ty(enc_ctx.tcx, enc_ctx, elem_ty, idx_data_cpn.init_elem_ty());
                     PlaceKind::Other
                 }
                 mir::ProjectionElem::ConstantIndex{ .. } => {

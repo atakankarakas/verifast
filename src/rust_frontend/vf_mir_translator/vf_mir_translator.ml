@@ -412,10 +412,19 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
       Rust_parser.flatten_module_decls loc []
         [ Ast.ModuleDecl (loc, crateName, [], ds) ]
     in
+    let std_lib_path =
+      Filename.concat
+        (Filename.dirname Sys.executable_name)
+        "rust/std/lib.rsspec"
+    in
+    let deps =
+      if header_path = std_lib_path then [ prelude_path ]
+      else [ prelude_path; std_lib_path ]
+    in
     let header =
       ( Ast.dummy_loc,
         (Lexer.AngleBracketInclude, header_name, header_path),
-        [ prelude_path ],
+        deps,
         decls )
     in
     [ header ]
@@ -772,6 +781,14 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
         (String.sub name 0 (i - 2)
         ^ "::<impl std::"
         ^ String.sub name (i + 12) (String.length name - i - 12))
+    | Some i when substring_eq name (i - 2) "::<core::" ->
+      canonicalize_item_name
+        (String.sub name 0 (i - 2)
+        ^ "::<std::"
+        ^ String.sub name (i + 7) (String.length name - i - 7))
+    | Some 0 when String.starts_with ~prefix:"<[core::" name ->
+      canonicalize_item_name
+        ("std::<impl [std::" ^ String.sub name 8 (String.length name - 8))
     | _ ->
       if String.starts_with ~prefix:"core::" name then
         "std::" ^ String.sub name 6 (String.length name - 6)
@@ -1407,12 +1424,19 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
       in
       Ok (Mir.GenArgConst ty_expr)
 
+  (* rustc names the type parameter of an argument-position `impl Trait` after its bounds,
+     e.g. `impl FnOnce(T) -> T`. Map such names to a valid (uppercase) identifier. *)
+  and sanitize_impl_trait_tparam (name : string) =
+    if String.starts_with ~prefix:"impl " name then
+      "Impl_" ^ Digest.to_hex (Digest.string name)
+    else name
+
   and decode_generic_param (gen_param_cpn : VfMirRd.GenericParamDef.t) =
     let open VfMirRd.GenericParamDef in
     let open VfMirRd.GenericParamDefKind in
     let name = name_get gen_param_cpn in
     match get (kind_get gen_param_cpn) with
-    | Type -> `Type name
+    | Type -> `Type (sanitize_impl_trait_tparam name)
     | Lifetime -> `Lifetime name
     | Const -> failwith "Const generic parameters are not yet supported"
 
@@ -1692,7 +1716,7 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
     | Never -> `Never
     | Tuple substs_cpn -> `Tuple (List.map decode_ty substs_cpn)
     | Alias _ -> `Alias
-    | Param name -> `Param name
+    | Param name -> `Param (sanitize_impl_trait_tparam name)
     | Bound -> `Bound
     | Placeholder -> `Placeholder
     | Infer -> `Infer
@@ -1737,6 +1761,7 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
     | _ -> []
 
   and translate_param_ty (name : string) (loc : Ast.loc) =
+    let name = sanitize_impl_trait_tparam name in
     let open Ast in
     let vf_ty = IdentTypeExpr (loc, None, name) in
     let interp : RustBelt.ty_interp =
@@ -1949,6 +1974,9 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
       let ghost_stmts = ref Args.ghost_stmts
       let body_imp_loc = Args.body_imp_loc
       let body_tr_defs_ctx = Args.body_tr_defs_ctx
+      let local_mir_tys : (string, D.ty) Hashtbl.t = Hashtbl.create 16
+      (* Maps each Box-typed local `b` assigned by `b = deref_copy *r` to `r` *)
+      let box_deref_copy_refs : (string, string) Hashtbl.t = Hashtbl.create 4
 
       let fetch_ghost_stmts_before (l : Ast.loc0) =
         let* gs_before, gs_rem =
@@ -1991,6 +2019,7 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
       let src_info_cpn = source_info_get local_decl_cpn in
       let* { Mir.span = loc; Mir.scope } = translate_source_info src_info_cpn in
       let ty_cpn = ty_get local_decl_cpn |> D.decode_ty in
+      Hashtbl.replace State.local_mir_tys id ty_cpn;
       Rocq_writer.rocq_print_tuple TranslatorArgs.rocq_writer begin fun () ->
         Rocq_writer.rocq_print_tuple_element TranslatorArgs.rocq_writer begin fun () ->
           Rocq_writer.rocq_print_string_literal TranslatorArgs.rocq_writer id
@@ -2041,16 +2070,17 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
       | Field of string option * int
       | Downcast of int
       | BoxAsNonNull
+      | IndexElem of string * Ast.type_expr
 
-    let decode_place_element (place_elm : PlaceElementRd.t) : place_element =
+    let decode_place_element (loc : Ast.loc) (place_elm : PlaceElementRd.t) : (place_element, _) result =
       let open PlaceElementRd in
       match get place_elm with
       | Deref ->
         Rocq_writer.rocq_print_ident TranslatorArgs.rocq_writer "Deref";
-        Deref
+        Ok Deref
       | BoxAsNonNull _ ->
         Rocq_writer.rocq_print_ident TranslatorArgs.rocq_writer "BoxAsNonNull";
-        BoxAsNonNull
+        Ok BoxAsNonNull
       | Field field_data_cpn ->
           let open FieldData in
           let index = index_get field_data_cpn in
@@ -2061,8 +2091,14 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
             | Something name_cpn ->
                 Some (SymbolRd.name_get (VfMirRd.of_pointer name_cpn))
           in
-          Field (name, Stdint.Uint32.to_int index)
-      | Downcast variant_index -> Downcast (Stdint.Uint32.to_int variant_index)
+          Ok (Field (name, Stdint.Uint32.to_int index))
+      | Downcast variant_index -> Ok (Downcast (Stdint.Uint32.to_int variant_index))
+      | Index idx_data_cpn ->
+          let open IndexData in
+          let idx_var = translate_local_decl_id (local_get idx_data_cpn) in
+          let* elem_ty = translate_ty (elem_ty_get idx_data_cpn) loc in
+          Ok (IndexElem (idx_var, elem_ty.Mir.vf_ty))
+      | _ -> Error (`TrPlaceElement "Unsupported place element")
 
     let translate_projection (loc : Ast.loc) (elems : place_element list)
         (e : Ast.expr) (e_is_mutable : bool) :
@@ -2070,6 +2106,24 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
       let rec iter elems =
         match elems with
         | [] -> (e, e_is_mutable)
+        | IndexElem (idx_var, elem_ty) :: Deref :: elems ->
+            let e1, _ = iter elems in
+            let base_ptr =
+              Ast.CastExpr
+                ( loc,
+                  Ast.PtrTypeExpr (loc, elem_ty),
+                  Ast.CallExpr
+                    ( loc,
+                      "strip_pointer_metadata",
+                      [],
+                      [],
+                      [ Ast.LitPat (Ast.CastExpr (loc, Ast.IdentTypeExpr (loc, None, "pointer"), e1)) ],
+                      Ast.Static ) )
+            in
+            (Ast.Deref (loc, Ast.Operation (loc, Ast.Add, [ base_ptr; Ast.Var (loc, idx_var) ])), true)
+        | IndexElem (idx_var, _) :: elems ->
+            let e1, e1_is_mutable = iter elems in
+            (Ast.ReadArray (loc, e1, Ast.Var (loc, idx_var)), e1_is_mutable)
         | Deref :: elems ->
             let e1, e1_is_mutable = iter elems in
             (Ast.Deref (loc, e1), true)
@@ -2107,12 +2161,12 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
         Rocq_writer.rocq_print_string_literal TranslatorArgs.rocq_writer id
       end;
       let projection_cpn = projection_get_list place_cpn in
-      let place_elems =
+      let* place_elems =
         Rocq_writer.rocq_print_tuple_element TranslatorArgs.rocq_writer @@ fun () ->
           Rocq_writer.rocq_print_small_list TranslatorArgs.rocq_writer @@ fun () ->
-            projection_cpn |> List.map @@ fun pe_cpn ->
+            projection_cpn |> ListAux.try_map @@ fun pe_cpn ->
               Rocq_writer.rocq_print_small_list_element TranslatorArgs.rocq_writer @@ fun () ->
-                decode_place_element pe_cpn
+                decode_place_element loc pe_cpn
       in
       Ok
         (translate_projection loc (List.rev place_elems)
@@ -2613,7 +2667,7 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
                 Ok
                   ( tmp_rvalue_binders,
                     FnCallResult (CastExpr (fn_loc, PtrTypeExpr (fn_loc, ManifestTypeExpr (fn_loc, Int (Unsigned, FixedWidthRank 0))), arg)) )
-            | "std::slice::<impl [T]>::as_ptr" ->
+            | "std::slice::<impl [T]>::as_ptr" | "std::slice::<impl [T]>::as_mut_ptr" ->
                 let [ Mir.GenArgType gen_arg_ty_info; _ ] = substs in
                 let [ arg ] = args in
                 Ok
@@ -3205,6 +3259,91 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
                 in
                 Ok (`TrRvalueAggregate init_stmts_builder))
 
+    (* The locals of the current body that only ever hold a shared reference to an immutable local whose
+       type does not need dropping. Creating such a reference is a no-op (see case Ref of translate_rvalue),
+       so there is no ref_initialized chunk for its value, and a shared reborrow of it is a no-op as well.
+       A local qualifies only if every write to it in the body is such an assignment and its address is not
+       taken mutably, so the result does not depend on the order in which the basic blocks are translated. *)
+    let imm_local_ref_locals : (string, unit) Hashtbl.t = Hashtbl.create 4
+
+    let compute_imm_local_ref_locals (local_ids : string list)
+        (bblocks_cpn : BasicBlockRd.t list) =
+      Hashtbl.reset imm_local_ref_locals;
+      let place_local_id place_cpn =
+        translate_local_decl_id (PlaceRd.local_get place_cpn)
+      in
+      let place_has_no_projection place_cpn =
+        match PlaceRd.projection_get_list place_cpn with [] -> true | _ -> false
+      in
+      let place_has_deref place_cpn =
+        PlaceRd.projection_get_list place_cpn
+        |> List.exists (fun elem_cpn ->
+               let open PlaceElementRd in
+               match get elem_cpn with Deref -> true | _ -> false)
+      in
+      let is_shared_ref_to_imm_local rvalue_cpn =
+        let open RvalueRd in
+        match get rvalue_cpn with
+        | Ref ref_data_cpn ->
+            let open RefData in
+            let place_cpn = place_get ref_data_cpn in
+            (match BorrowKind.get (bor_kind_get ref_data_cpn) with
+             | Shared -> true
+             | _ -> false)
+            && place_does_not_need_drop_get ref_data_cpn
+            && (not (PlaceRd.local_is_mutable_get place_cpn))
+            && not (place_has_deref place_cpn)
+        | _ -> false
+      in
+      let assigned = Hashtbl.create 4 in
+      let disqualified = Hashtbl.create 4 in
+      let disqualify place_cpn =
+        Hashtbl.replace disqualified (place_local_id place_cpn) ()
+      in
+      let has_unsupported_terminator = ref false in
+      bblocks_cpn
+      |> List.iter (fun bblock_cpn ->
+             BasicBlockRd.statements_get_list bblock_cpn
+             |> List.iter (fun statement_cpn ->
+                    let open StatementKindRd in
+                    match get (StatementRd.kind_get statement_cpn) with
+                    | Assign assign_data_cpn ->
+                        let lhs_place_cpn = AssignData.lhs_place_get assign_data_cpn in
+                        let rhs_rvalue_cpn = AssignData.rhs_rvalue_get assign_data_cpn in
+                        if place_has_no_projection lhs_place_cpn
+                           && is_shared_ref_to_imm_local rhs_rvalue_cpn
+                        then Hashtbl.replace assigned (place_local_id lhs_place_cpn) ()
+                        else disqualify lhs_place_cpn;
+                        let open RvalueRd in
+                        (match get rhs_rvalue_cpn with
+                         | Ref ref_data_cpn -> (
+                             let open RefData in
+                             match BorrowKind.get (bor_kind_get ref_data_cpn) with
+                             | Shared -> ()
+                             | _ -> disqualify (place_get ref_data_cpn))
+                         | RawPtr raw_ptr_data_cpn ->
+                             disqualify (RawPtrData.place_get raw_ptr_data_cpn)
+                         | _ -> ())
+                    | _ -> ());
+             let open TerminatorKindRd in
+             match get (TerminatorRd.kind_get (BasicBlockRd.terminator_get bblock_cpn)) with
+             | Call fn_call_data_cpn ->
+                 disqualify (FnCallDataRd.destination_get fn_call_data_cpn)
+             | InlineAsm | TailCall | Yield -> has_unsupported_terminator := true
+             | _ -> ());
+      if not !has_unsupported_terminator then
+        local_ids
+        |> List.iter (fun id ->
+               if Hashtbl.mem assigned id && not (Hashtbl.mem disqualified id)
+               then Hashtbl.replace imm_local_ref_locals id ())
+
+    (* If local `id` has type `&[T; N]`, `&mut [T; N]`, `*const [T; N]` or `*mut [T; N]`, returns N. *)
+    let pointee_array_size_of_local (id : string) =
+      match Hashtbl.find_opt State.local_mir_tys id with
+      | Some { kind = (Ref { ty = { kind = Array { size; _ }; _ }; _ }
+                      | RawPtr { ty = { kind = Array { size; _ }; _ }; _ }); _ } -> Some size
+      | _ -> None
+
     let translate_rvalue (rvalue_cpn : RvalueRd.t) (loc : Ast.loc) =
       let open RvalueRd in
       let tr_operand operand =
@@ -3237,10 +3376,19 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
           let place_does_not_need_drop = place_does_not_need_drop_get ref_data_cpn in
           let* place_expr, place_is_mutable = translate_place place_cpn loc in
           let (path, line, _), _ = Ast.lexed_loc loc in
+          let is_reborrow_of_imm_local_ref =
+            bor_kind = Shared
+            &&
+            match place_expr with
+            | Ast.Deref (_, Ast.Var (_, id)) -> Hashtbl.mem imm_local_ref_locals id
+            | _ -> false
+          in
           let ignore_ref_creation =
             bor_kind = Mut
             ||
             not place_is_mutable && place_does_not_need_drop
+            ||
+            is_reborrow_of_imm_local_ref
             ||
             (* ignore &mut E for now *)
             if TranslatorArgs.ignore_ref_creation then true
@@ -3363,16 +3511,46 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
           match cast_data with
             {operand=Copy {local; projection=[BoxAsNonNull _]}} ->
             let id = translate_local_decl_id_ local.name in
+            (* If the Box is a `deref_copy` of `*r`, use the original Box at `r` rather than the copy. *)
+            let box_ptr_expr =
+              match Hashtbl.find_opt State.box_deref_copy_refs id with
+              | Some ref_id -> Ast.Var (loc, ref_id)
+              | None -> Ast.AddressOf (loc, Ast.Var (loc, id))
+            in
             let e =
               ( Ast.CallExpr
                 ( loc,
                   "std::boxed::Box::<T, A>::as_mut_ptr",
                   [],
                   [],
-                  [ LitPat (AddressOf (loc, Var (loc, id))) ],
+                  [ LitPat box_ptr_expr ],
                   Static ))
             in
             Ok (`TrRvalueExpr e)
+          (* Unsizing coercion from a pointer or reference to an array `[T; N]` to a pointer or
+             reference to a slice `[T]`, e.g. `p as *const [T]` or `&[T; N]` to `&[T]`.
+             The result is a slice pointer to the same address with length N. *)
+          | { kind = PointerCoercion;
+              operand = (Copy { local; projection = [] } | Move { local; projection = [] });
+              ty = { kind = (Ref { ty = { kind = Slice elem_ty_cpn; _ }; _ }
+                            | RawPtr { ty = { kind = Slice elem_ty_cpn; _ }; _ }); _ } }
+            when Option.is_some (pointee_array_size_of_local (translate_local_decl_id_ local.name)) ->
+            let src_id = translate_local_decl_id_ local.name in
+            let size = Option.get (pointee_array_size_of_local src_id) in
+            let* elem_ty_info = translate_decoded_ty elem_ty_cpn loc in
+            let elem_vf_ty = elem_ty_info.vf_ty in
+            let* len_expr = translate_ty_const size loc in
+            let src_expr = Ast.Var (loc, src_id) in
+            Ok (`TrRvalueExpr
+              (result_of_outcome loc
+                (Ast.CallExpr
+                  ( loc,
+                    "std::ptr::slice_from_raw_parts_mut",
+                    [ elem_vf_ty ],
+                    [],
+                    [ LitPat (Ast.CastExpr (loc, Ast.PtrTypeExpr (loc, elem_vf_ty), src_expr));
+                      LitPat len_expr ],
+                    Ast.Static ))))
           | _ ->
           let* ty_info = translate_decoded_ty cast_data.ty loc in
           let ty = ty_info.vf_ty in
@@ -3460,6 +3638,30 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
             Rocq_writer.rocq_print_argument TranslatorArgs.rocq_writer @@ fun () ->
             translate_rvalue rhs_rvalue_cpn loc
           in
+          let is_box_local id =
+            match Hashtbl.find_opt State.local_mir_tys id with
+            | Some ty -> (match decode_ty ty with `Adt ("std::boxed::Box", _, _) -> true | _ -> false)
+            | None -> false
+          in
+          let is_ref_local id =
+            match Hashtbl.find_opt State.local_mir_tys id with
+            | Some { kind = Ref _; _ } -> true
+            | _ -> false
+          in
+          match rhs_rvalue, lhs_place with
+          (* `b = deref_copy *r` with `r: &Box<T, A>` or `&mut Box<T, A>`. A Box is not Copy and cannot be
+             moved out of a reference, so MIR copies a Box out of `*r` only through `CopyForDeref`, whose result
+             is used only as the base of a deref projection, i.e. (after box deref elaboration) through
+             `BoxAsNonNull`. We do not perform the copy; the `BoxAsNonNull` cast uses the original Box at `r`
+             instead (see `box_deref_copy_refs`). *)
+          | `TrRvalueExpr (Ast.Deref (_, Ast.Var (_, ref_id))), Ast.Var (_, lhs_id)
+            when is_box_local lhs_id && is_ref_local ref_id ->
+              Hashtbl.replace State.box_deref_copy_refs lhs_id ref_id;
+              Ok []
+          | _ ->
+          (match lhs_place with
+           | Ast.Var (_, lhs_id) -> Hashtbl.remove State.box_deref_copy_refs lhs_id
+           | _ -> ());
           match rhs_rvalue with
           | `TrRvalueExpr rhs_expr ->
               let assign_stmt =
@@ -4652,6 +4854,7 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
     match get n_cpn with
     | Plain ident_cpn ->
         let* name, loc = translate_ident ident_cpn in
+        let name = if is_type_param_name then sanitize_impl_trait_tparam name else name in
         if is_type_param_name && not (Verifast0.tparam_is_uppercase name) then
           raise
             (Ast.StaticError
@@ -4694,6 +4897,7 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
     let kind_cpn = kind_get p_cpn in
     let kind = translate_generic_param_def_kind kind_cpn in
     let name = name_get p_cpn in
+    let name = if kind = Hir.GenParamType then sanitize_impl_trait_tparam name else name in
     name, kind
 
   let translate_hir_generics (gens_cpn : HirGenericsRd.t) =
@@ -4977,7 +5181,7 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
         let early_bound_generic_param_names =
           generics_get_list body_cpn
           |> List.map @@ fun generic_param ->
-             VfMirRd.GenericParamDef.name_get generic_param
+             sanitize_impl_trait_tparam (VfMirRd.GenericParamDef.name_get generic_param)
         in
         let early_gens, late_gens =
           List.partition
@@ -5149,7 +5353,21 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
             in
             match contract_opt with
             | None -> Ok (None, (contract_template, false))
-            | Some contract -> Ok (Some contract_template, contract)
+            | Some contract ->
+                let is_public =
+                  match VisibilityRd.get (visibility_get body_cpn) with
+                  | VisibilityRd.Restricted -> false
+                  | _ -> true
+                in
+                let has_safety_proof =
+                  match contract with
+                  | ((_, (_, Some _), _, _), _) -> true
+                  | _ -> false
+                in
+                if is_public || is_trait_fn_get body_cpn || has_safety_proof then
+                  Ok (Some contract_template, contract)
+                else
+                  Ok (None, contract)
         in
         let span_cpn = span_get body_cpn in
         let* loc = translate_span_data span_cpn in
@@ -5206,6 +5424,9 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
               List.map (translate_to_vf_local_decl loc) (ret_place_decl :: local_decls)
             in
             let bblocks_cpn = basic_blocks_get_list body_cpn in
+            compute_imm_local_ref_locals
+              (List.map (fun ({ id } : Mir.local_decl) -> id) local_decls)
+              bblocks_cpn;
             let* bblocks =
               Rocq_writer.rocq_print_big_record_field Args.rocq_writer "basic_blocks" @@ fun () ->
                 Rocq_writer.rocq_print_big_list Args.rocq_writer @@ fun () ->
@@ -6385,78 +6606,6 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
              If sync_preds = Some xs, then xs is a list of type parameters such that if any of them are not Sync, then this ADT is not Sync.
              xs may contain duplicates. *)
           let send_preds, sync_preds =
-            (* Computes the map from impl generic params to ADT generic params *)
-            let get_impl_generic_param_map loc trait_impl_cpn =
-              let impl_generics =
-                TraitImplRd.generics_get_list trait_impl_cpn
-                |> List.map decode_generic_param
-              in
-              let impl_generic_type_params =
-                List.filter_map
-                  (function `Type x -> Some x | _ -> None)
-                  impl_generics
-              in
-              let adt_generic_type_params =
-                List.filter_map
-                  (function `Type x -> Some x | _ -> None)
-                  generics
-              in
-              let impl_generic_lifetime_params =
-                List.filter_map
-                  (function `Lifetime x -> Some x | _ -> None)
-                  impl_generics
-              in
-              let adt_generic_lifetime_params =
-                List.filter_map
-                  (function `Lifetime x -> Some x | _ -> None)
-                  generics
-              in
-              let impl_type_param_map =
-                match
-                  Util.zip impl_generic_type_params adt_generic_type_params
-                with
-                | Some bs -> bs
-                | None ->
-                    Ast.static_error loc
-                      "Number of impl generic type parameters does not match \
-                       number of ADT generic type parameters"
-                      None
-              in
-              let impl_lifetime_param_map =
-                match
-                  Util.zip impl_generic_lifetime_params
-                    adt_generic_lifetime_params
-                with
-                | Some bs -> bs
-                | None ->
-                    Ast.static_error loc
-                      "Number of impl generic lifetime parameters does not \
-                       match number of ADT generic lifetime parameters"
-                      None
-              in
-              let [ `Type (`Adt (_, _, self_ty_gen_args)) ] =
-                TraitImplRd.gen_args_get_list trait_impl_cpn
-                |> List.map D.decode_generic_arg
-                |> List.map decode_generic_arg
-              in
-              (match Util.zip impl_generics self_ty_gen_args with
-              | None ->
-                  Ast.static_error loc
-                    "Number of trait self type generic arguments does not \
-                     match impl generic parameter list"
-                    None
-              | Some bs -> (
-                  bs
-                  |> List.iter @@ function
-                     | `Type x, `Type (`Param y) when x = y -> ()
-                     | `Lifetime x, `Lifetime y when x = y -> ()
-                     | _ ->
-                         Ast.static_error loc
-                           "Trait self type generic arguments do not match \
-                            impl generic parameter list"
-                           None));
-              (impl_type_param_map, impl_lifetime_param_map)
-            in
             let check_impl_generics_matches_adt loc trait_impl_cpn =
               let impl_generics =
                 TraitImplRd.generics_get_list trait_impl_cpn
@@ -6510,9 +6659,33 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
                         (string_of_clauses clauses))
                      None
             in
+            (* Maps each impl type parameter that appears directly as an argument of the
+               impl's self type to the corresponding ADT type parameter. This also supports
+               impls for a specific instantiation of the ADT, such as
+               `unsafe impl<K: Send> Send for NodeRef<marker::Owned, K> {}`, whose generic
+               parameter list differs from the ADT's. *)
             let get_impl_clauses { loc; trait_impl_cpn } =
-              let impl_type_param_map, impl_lifetime_param_map =
-                get_impl_generic_param_map loc trait_impl_cpn
+              let self_ty_gen_args =
+                match
+                  TraitImplRd.gen_args_get_list trait_impl_cpn
+                  |> List.map D.decode_generic_arg
+                  |> List.map decode_generic_arg
+                with
+                | [ `Type (`Adt (_, _, self_ty_gen_args)) ] -> self_ty_gen_args
+                | _ -> Ast.static_error loc "The self type of this impl is not an ADT" None
+              in
+              let impl_type_param_map =
+                match Util.zip generics self_ty_gen_args with
+                | Some bs ->
+                    bs
+                    |> List.filter_map (function
+                         | `Type adt_p, `Type (`Param impl_p) -> Some (impl_p, adt_p)
+                         | _ -> None)
+                | None ->
+                    Ast.static_error loc
+                      "Number of impl self type generic arguments does not match \
+                       number of ADT generic parameters"
+                      None
               in
               let impl_clauses =
                 TraitImplRd.clauses_get_list trait_impl_cpn
@@ -6521,11 +6694,13 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
               in
               impl_clauses
               |> Util.flatmap (function
-                   | `Trait (trait_name', `Type (`Param x) :: _) ->
-                       [
-                         ( List.assoc x impl_type_param_map,
-                           canonicalize_item_name trait_name' );
-                       ]
+                   | `Trait (trait_name', `Type (`Param x) :: _) -> (
+                       (* A bound on an impl type parameter that is not itself an argument of
+                          the self type is dropped. A shorter list of preds is always valid
+                          (see the comment on send_preds above). *)
+                       match List.assoc_opt x impl_type_param_map with
+                       | Some adt_p -> [ (adt_p, canonicalize_item_name trait_name') ]
+                       | None -> [])
                    | _ -> [])
             in
             let preds_union preds1 preds2 =
@@ -7639,6 +7814,15 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
     | ( RawPtr { ty = ty1; mutability = mut1 },
         RawPtr { ty = ty2; mutability = mut2 } ) ->
         if mut1 = mut2 then match_types env ty1 ty2 else None
+    | Array { elem_ty = elem_ty1; size = size1 }, Array { elem_ty = elem_ty2; size = size2 } ->
+        match_types env elem_ty1 elem_ty2 >>= fun env ->
+        begin match size1.kind with
+        | Param { name } -> (
+            match List.assoc_opt name env.const_env with
+            | None -> Some { env with const_env = (name, size2) :: env.const_env }
+            | Some size1' -> if size1' = size2 then Some env else None)
+        | _ -> if size1 = size2 then Some env else None
+        end
     | _ -> None
 
   and match_type_lists env tys1 tys2 =
@@ -7913,6 +8097,12 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
     | Ast.ManifestTypeExpr (_, Int (Signed, FixedWidthRank 3)) -> {kind = Type {kind=Int I64}}
     | Ast.ManifestTypeExpr (_, Int (Signed, FixedWidthRank 4)) -> {kind = Type {kind=Int I128}}
     | Ast.ManifestTypeExpr (_, Int (Signed, PtrRank)) -> {kind = Type {kind=Int ISize}}
+    | Ast.StaticArrayTypeExpr (_, elem_te, Ast.IdentTypeExpr (_, None, n)) when List.mem_assoc n tparams ->
+      begin match generic_arg_of_type_expr tparams elem_te with
+      | { kind = Type elem_ty } ->
+        { kind = Type { kind = Array { elem_ty; size = { kind = Param { name = n; index = Stdint.Uint32.zero } } } } }
+      | _ -> Ast.static_error (Ast.type_expr_loc elem_te) "Array element type expected" None
+      end
     | te -> Ast.static_error (Ast.type_expr_loc te) "This type expression is not supported in function specializations" None
 
   let translate_vf_mir (extern_specs : string list)
@@ -7971,6 +8161,8 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
                 |> List.map @@ fun (x, _): D.generic_arg ->
                     if String.starts_with ~prefix:"'" x then
                       { kind = Lifetime { id = List.assoc x env.lifetime_env } }
+                    else if List.mem_assoc x env.const_env then
+                      { kind = Const (List.assoc x env.const_env) }
                     else
                       { kind = Type (List.assoc x env.type_env) }
               in

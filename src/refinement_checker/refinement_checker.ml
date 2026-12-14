@@ -321,7 +321,7 @@ type term =
 | FnDef of string * gen_arg list
 | ScalarInt of literal_const_expr
 | StaticPtr of string
-| ConstPtr of string (* The bytes the constant pointer points to *)
+| ConstPtr of bool * bool * Stdint.Uint64.t * string (* immutable, shared_ref, offset, bytes *)
 | SliceConstant of ty * string
 | AddressOfNonMutLocal of < > * local_variable_path (* The object serves to ensure two AddressOfNonMutLocal values do not compare equal even if their variable names happen to match. *)
 | FieldTerm of term * int
@@ -335,7 +335,7 @@ let rec string_of_term = function
 | EnumValue (variant, ts) -> Printf.sprintf "EnumValue %s %s" variant (string_of_terms ts)
 | FnDef (fn, genArgs) -> Printf.sprintf "FnDef %s [%s]" fn (String.concat "; " (List.map string_of_gen_arg genArgs))
 | ScalarInt literal -> Printf.sprintf "ScalarInt %s" (string_of_literal_const_expr literal)
-| ConstPtr bytes -> Printf.sprintf "ConstPtr %s" bytes
+| ConstPtr (imm, shr, off, bytes) -> Printf.sprintf "ConstPtr (%b, %b, %s, %s)" imm shr (Stdint.Uint64.to_string off) bytes
 | SliceConstant (ty, bytes) -> Printf.sprintf "SliceConstant %s %s" (string_of_ty ty) bytes
 | Closure ts -> Printf.sprintf "Closure %s" (string_of_terms ts)
 | AddressOfNonMutLocal (_, lv_path) -> Printf.sprintf "AddressOfNonMutLocal %s" (string_of_lv_path lv_path)
@@ -362,7 +362,9 @@ let string_of_local_var_state = function
 
 let eval_mir_const genv mir_const_cpn =
   match mir_const_cpn with
-    Ty mir_ty_const_cpn -> failwith "Using typesystem constant expressions as MIR constant operands is not yet supported"
+    Ty { const = { kind = Value { ty; val_tree = Leaf scalar_int_cpn } }; _ } ->
+    ScalarInt (decode_scalar_int (decode_ty genv ty) scalar_int_cpn)
+  | Ty mir_ty_const_cpn -> failwith "Using typesystem constant expressions as MIR constant operands is not yet supported"
   | Val mir_val_const_cpn ->
     let ty = decode_ty genv mir_val_const_cpn.ty in
     let mir_const_value_cpn = mir_val_const_cpn.const_value in
@@ -377,8 +379,11 @@ let eval_mir_const genv mir_const_cpn =
         match provenance.alloc with
           Function -> failwith "TODO: GlobalAlloc::Function"
         | VTable -> failwith "TODO: GlobalAlloc::VTable"
-        | Static def_id -> StaticPtr def_id
-        | Memory alloc -> ConstPtr alloc.bytes
+        | Static def_id ->
+          assert (offset = Stdint.Uint64.zero);
+          StaticPtr def_id
+        | Memory alloc ->
+          ConstPtr (provenance.immutable, provenance.shared_ref, offset, alloc.bytes)
         | TypeId -> failwith "TODO: GlobalAlloc::TypeId"
       end
     | ZeroSized ->
@@ -544,6 +549,7 @@ let fns_to_be_inlined: (string * body) list =
               };
               target={index=Stdint.Uint32.of_int 2};
               unwind_action=Cleanup {index=Stdint.Uint32.of_int 4};
+              place_does_not_need_drop=false;
             };
             source_info={span}
           };
@@ -568,6 +574,7 @@ let fns_to_be_inlined: (string * body) list =
               };
               target={index=Stdint.Uint32.of_int 4};
               unwind_action=Terminate;
+              place_does_not_need_drop=false;
             };
             source_info={span}
           };
@@ -1601,6 +1608,7 @@ type command =
 | Field of int (* Pop a value from the top of the operand stack, which is an aggregate value, and push the specified field of the aggregate value *)
 | BoxAsPtr (* Pop a value from the top of the operand stack, which is a Box, and push a pointer to the contents of the Box *)
 | Downcast of int (* Pop a value from the top of the operand stack, which is an enum value, and push the specified variant of the enum value *)
+| IndexElem (* Pop an index and an array/slice value from the operand stack, and push the indexed element *)
 | Constant of const_operand (* Push a constant operand onto the operand stack *)
 | Repeat of ty_const
 | Ref of rvalue_ref_data
@@ -1623,6 +1631,7 @@ let string_of_command c =
   | Field i -> Printf.sprintf "Field %d" i
   | BoxAsPtr -> "BoxAsPtr"
   | Downcast i -> Printf.sprintf "Downcast %d" i
+  | IndexElem -> "IndexElem"
   | Constant {const} -> Printf.sprintf "Constant %s" (string_of_mir_const const)
   | Repeat count -> Printf.sprintf "Repeat <TyConst>"
   | Ref data -> string_of_rvalue_ref_data data
@@ -1637,10 +1646,11 @@ let string_of_command c =
 
 let commands_for_loading_place {local; projection}: command list =
   let proj_cmds =
-    projection |> List.map @@ function
-      (Deref: place_elem) -> (Deref: command)
-    | Field {index} -> Field (Stdint.Uint32.to_int index)
-    | Downcast index -> Downcast (Stdint.Uint32.to_int index)
+    projection |> List.concat_map @@ function
+      (Deref: place_elem) -> [(Deref: command)]
+    | Field {index} -> [Field (Stdint.Uint32.to_int index)]
+    | Downcast index -> [Downcast (Stdint.Uint32.to_int index)]
+    | Index {local} -> [LoadLocal local; IndexElem]
   in
   LoadLocal local::proj_cmds
 
@@ -1688,6 +1698,7 @@ type basic_block_info = <
   to_string: string;
   sibling: int -> basic_block_info;
   caller: (string (* callee result variable *) * place (* destination place *) * basic_block_info (* destination basic block *)) option;
+  local_ty: string -> ty option;
 >
 
 let rec basic_block_info_of genv bbs predecessors bb_idx: basic_block_info =
@@ -1704,6 +1715,7 @@ let rec basic_block_info_of genv bbs predecessors bb_idx: basic_block_info =
     method to_string = string_of_basic_block_path id
     method sibling i = basic_block_info_of genv bbs (bb_idx::predecessors) i
     method caller = None
+    method local_ty _ = None
   end
 
 let canonicalize_item_name name =
@@ -1712,7 +1724,7 @@ let canonicalize_item_name name =
   else
     name
 
-let rec process_commands bodies (env: env) opnds (i_bb: basic_block_info) i_s (ss_i: command list) =
+let rec process_commands ?(force_inline=false) bodies (env: env) opnds (i_bb: basic_block_info) i_s (ss_i: command list) =
   let load_from_lv_path: 'r. local_variable_path -> (string -> 'r) -> (term -> 'r) -> 'r = fun localPath fallback cont ->
     begin match List.assoc localPath env with
       Value v -> cont v
@@ -1738,7 +1750,7 @@ let rec process_commands bodies (env: env) opnds (i_bb: basic_block_info) i_s (s
       | [Field {index}] ->
         load_from_local place.local fallback @@ fun v ->
         begin match v with
-          Closure vs -> cont (List.nth vs (Stdint.Uint32.to_int index))
+          Closure vs | Tuple vs -> cont (List.nth vs (Stdint.Uint32.to_int index))
         | _ -> fallback "Field projections"
         end
       | _ -> fallback "Place projections"
@@ -1758,22 +1770,31 @@ let rec process_commands bodies (env: env) opnds (i_bb: basic_block_info) i_s (s
     | operand::operands ->
       eval_operand operand fallback (fun v -> eval_operands operands fallback (fun vs -> cont (v::vs)))
   in
-  let inline_call0 funcName generic_params substs call (body: body) =
+  let inline_call0 ?(unpack_tuple_arg=false) funcName generic_params substs call (body: body) =
     let {args; destination; target; unwind_action} = call in
     let args = args |> List.map @@ fun arg ->
       eval_operand arg (fun msg -> failwith (msg ^ " are not yet supported as arguments of inlined calls")) (fun v -> v)
+    in
+    let args =
+      if unpack_tuple_arg then
+        match args with
+          [clos; Tuple tuple_args] -> clos :: tuple_args
+        | _ -> args
+      else args
     in
     let caller = Some i_bb#id in
     let genv =
       let rec iter lifetimes types consts (generic_params: generic_param_def list) substs =
         match generic_params, substs with
-          [], [] -> {lifetimes; types; consts}
+          [], _ -> {lifetimes; types; consts}
         | {name; kind=Lifetime}::generic_params, Lifetime lifetime::substs ->
           iter ((name, lifetime)::lifetimes) types consts generic_params substs
         | {name; kind=Type}::generic_params, Type ty::substs ->
           iter lifetimes ((name, ty)::types) consts generic_params substs
         | {name; kind=Const}::generic_params, Const const::substs ->
           iter lifetimes types ((name, const)::consts) generic_params substs
+        | {name; kind=Lifetime}::generic_params, _ ->
+          iter ((name, Region "'<erased>")::lifetimes) types consts generic_params substs
       in
       iter [] [] [] generic_params substs
     in
@@ -1799,12 +1820,16 @@ let rec process_commands bodies (env: env) opnds (i_bb: basic_block_info) i_s (s
       method to_string = string_of_basic_block_path callee_bb_id
       method sibling i' = bb_info_of (i::predecessors) i'
       method caller = caller_info
+      method local_ty name =
+        match Array.find_opt (fun (ld: local_decl) -> ld.id.name = name) locals with
+          Some ld -> Some (decode_ty genv ld.ty)
+        | None -> None
     end in
     let bb0 = bb_info_of [] 0 in
     process_commands bodies env [] bb0 0 bb0#commands (* TODO: deal with unwind_action *)
   in
   let inline_call funcName substs call (body: body) =
-    inline_call0 funcName body.generics substs call body
+    inline_call0 funcName (body.impl_block_generics @ body.generics) substs call body
   in
   let done_ () = 
     (env, opnds, i_bb, i_s, ss_i)
@@ -1816,21 +1841,44 @@ let rec process_commands bodies (env: env) opnds (i_bb: basic_block_info) i_s (s
       Call ({func=Constant {const=Val {const_value=ZeroSized; ty={kind=FnDef {id={name=funcName}; substs}}}}} as call) ->
       let funcName = canonicalize_item_name funcName in
       let substs = List.map (decode_gen_arg i_bb#genv) substs in
-      if funcName = "std::ops::FnOnce::call_once--VeriFast" then
+      let is_closure_call =
+        (funcName = "std::ops::FnOnce::call_once--VeriFast" || funcName = "std::ops::FnOnce::call_once") &&
+        (match substs with [Type (Closure _); Type (Tuple _)] -> true | _ -> false)
+      in
+      if is_closure_call then
         let [Type (Closure (closureName, closureGenArgs)); Type (Tuple paramTypes)] = substs in
         let body = List.assoc (canonicalize_def_path closureName) bodies in
         if !verbosity >= verbosity_call then Printf.printf "======== Inlined function ========\n%s" (Stringifier.string_of_body body);
         let closureGenArgs = Array.of_list closureGenArgs in
         let closureGenArgs = Array.to_list @@ Array.sub closureGenArgs 0 (Array.length closureGenArgs - 3) in
-        let genericParams = closureGenArgs |> List.map @@ fun arg ->
-          match arg with
-            Lifetime (Region name) -> {name; kind=Lifetime}
-          | Type (Param name) -> {name; kind=Type}
-          | Const (ParamConstExpr name) -> {name; kind=Const}
+        let genericParams =
+          let rec parent_generics name =
+            match String.rindex_opt name ':' with
+              Some i when i >= 1 && name.[i - 1] = ':' ->
+                let parent = String.sub name 0 (i - 1) in
+                begin match List.assoc_opt parent bodies with
+                  Some pbody ->
+                    let gs = pbody.impl_block_generics @ pbody.generics in
+                    if gs <> [] && List.for_all (fun (g: generic_param_def) -> g.name <> "") gs then gs
+                    else parent_generics parent
+                | _ -> parent_generics parent
+                end
+            | _ ->
+                closureGenArgs |> List.map @@ fun arg ->
+                  match arg with
+                    Lifetime (Region name) -> {name; kind=Lifetime}
+                  | Type (Param name) -> {name; kind=Type}
+                  | Const (ParamConstExpr name) -> {name; kind=Const}
+                  | _ -> {name=""; kind=Type}
+          in
+          parent_generics (canonicalize_def_path closureName)
         in
-        inline_call0 closureName genericParams closureGenArgs call body
+        let unpack_tuple_arg = (funcName = "std::ops::FnOnce::call_once") in
+        inline_call0 ~unpack_tuple_arg closureName genericParams closureGenArgs call body
       else if String.ends_with ~suffix:"__VeriFast_wrapper" funcName then
         inline_call funcName substs call (List.assoc funcName bodies)
+      else if force_inline && List.mem_assoc (canonicalize_def_path funcName) bodies then
+        inline_call funcName substs call (List.assoc (canonicalize_def_path funcName) bodies)
       else begin match List.assoc_opt funcName fns_to_be_inlined with
         Some body -> inline_call funcName substs call body
       | None -> done_ ()
@@ -1850,6 +1898,21 @@ let rec process_commands bodies (env: env) opnds (i_bb: basic_block_info) i_s (s
           end
       | Address _ -> failwith "The scenario where the result variable's address is taken is not yet supported for inlined calls"
       end
+    | Drop {place={local; projection=[]}; place_does_not_need_drop; target={index}; _} when i_bb#caller <> None && not (List.mem (Stdint.Uint32.to_int index) i_bb#predecessors) && (
+        place_does_not_need_drop ||
+        let rec trivially_no_drop = function
+          Bool | Char | Int _ | UInt _ | Float _ | Ref _ | RawPtr _ | FnDef _ | FnPtr _ | Never -> true
+        | Tuple ts -> List.for_all trivially_no_drop ts
+        | Adt (("core::ops::Range" | "std::ops::Range" | "core::ops::RangeInclusive" | "std::ops::RangeInclusive"), _, [Type t]) -> trivially_no_drop t
+        | _ -> false
+        in
+        match i_bb#local_ty local.name with
+          Some ty -> trivially_no_drop ty
+        | None -> false
+      ) ->
+      assert (opnds = []);
+      let i_bb = i_bb#sibling (Stdint.Uint32.to_int index) in
+      process_commands bodies env [] i_bb 0 i_bb#commands
     | Goto {index} when not (List.mem (Stdint.Uint32.to_int index) i_bb#predecessors) -> (* Non-looping jump *)
       assert (opnds = []);
       let i_bb = i_bb#sibling (Stdint.Uint32.to_int index) in
@@ -1953,7 +2016,7 @@ let rec values_equal (env0: env) (env1: env) (v0: term) (v1: term): bool =
       end
   | _, _ -> v0 = v1
 
-let check_place_element_refines_place_element (elem0: place_elem) (elem1: place_elem) =
+let check_place_element_refines_place_element (env0: env) caller0 (env1: env) caller1 (elem0: place_elem) (elem1: place_elem) =
   match elem0, elem1 with
   | Deref, Deref -> ()
   | Field field0, Field field1 ->
@@ -1961,7 +2024,13 @@ let check_place_element_refines_place_element (elem0: place_elem) (elem1: place_
       let fieldIndex1 = field1.index in
       if fieldIndex0 <> fieldIndex1 then failwith "Field indices do not match"
   | BoxAsNonNull _, BoxAsNonNull _ -> ()
-  | Index, Index -> failwith "PlaceElement::Index not supported"
+  | Index idx0, Index idx1 ->
+      let p0 = {lv_caller=caller0; lv_name=idx0.local.name} in
+      let p1 = {lv_caller=caller1; lv_name=idx1.local.name} in
+      begin match List.assoc_opt p0 env0, List.assoc_opt p1 env1 with
+        Some (Value v0), Some (Value v1) when values_equal env0 env1 v0 v1 -> ()
+      | _ -> failwith "Index place elements do not match"
+      end
   | ConstantIndex, ConstantIndex -> failwith "PlaceElement::ConstantIndex not supported"
   | Subslice, Subslice -> failwith "PlaceElement::Subslice not supported"
   | Downcast variant_idx0, Downcast variant_idx1 ->
@@ -1990,7 +2059,7 @@ let check_place_refines_place (env0: env) caller0 place0 (env1: env) caller1 pla
   let placeProjection1 = place1.projection in
   if List.length placeProjection0 <> List.length placeProjection1 then
     failwith "The two place expressions have a different number of projection elements";
-  List.iter2 check_place_element_refines_place_element placeProjection0 placeProjection1;
+  List.iter2 (check_place_element_refines_place_element env0 caller0 env1 caller1) placeProjection0 placeProjection1;
   match placeLocalState0, placeLocalState1 with
     Some (Address a1), Some (Address a2) ->
       if not (values_equal env0 env1 a1 a2) then failwith "The addresses of the two places are not equal";
@@ -2641,6 +2710,11 @@ let check_body_refines_body bodies0 bodies1 def_path body0 body1 =
             let v, opnds0, opnds1 = consume_operand opnds0 opnds1 in
             let v = fresh_symbol () in
             cont env0 (v::opnds0) env1 (v::opnds1)
+        | IndexElem, IndexElem ->
+            let _idx, opnds0, opnds1 = consume_operand opnds0 opnds1 in
+            let _base, opnds0, opnds1 = consume_operand opnds0 opnds1 in
+            let v = fresh_symbol () in
+            cont env0 (v::opnds0) env1 (v::opnds1)
         | Constant c0, Constant c1 ->
             let v0 = eval_const_operand i_bb0#genv c0 in
             let v1 = eval_const_operand i_bb1#genv c1 in
@@ -2655,7 +2729,16 @@ let check_body_refines_body bodies0 bodies1 def_path body0 body1 =
               let v = fresh_symbol () in
               cont env0 (v::opnds0) env1 (v::opnds1)
             end
-        | RawPtr raw_ptr_data_cpn0, RawPtr raw_ptr_data_cpn1 -> error "RawPtr: not yet supported"
+        | RawPtr raw_ptr0, RawPtr raw_ptr1 ->
+            (* `&raw const/mut place` evaluates to the address of `place`, like `&place`
+               but without creating a reference. *)
+            if raw_ptr0.mutability <> raw_ptr1.mutability then error "RawPtr: The mutabilities do not match";
+            begin match check_place_refines_place env0 caller0 raw_ptr0.place env1 caller1 raw_ptr1.place with
+              (Local x0, Local x1) | (LocalProjection x0, LocalProjection x1) -> local_address_taken x0 x1
+            | Nonlocal, Nonlocal ->
+              let v = fresh_symbol () in
+              cont env0 (v::opnds0) env1 (v::opnds1)
+            end
         | Cast ty0, Cast ty1 ->
             let v, opnds0, opnds1 = consume_operand opnds0 opnds1 in
             if decode_ty i_bb0#genv ty0 <> decode_ty i_bb1#genv ty1 then
@@ -2695,6 +2778,43 @@ let check_body_refines_body bodies0 bodies1 def_path body0 body1 =
             cont env0 opnds0 env1 opnds1
         | _ -> error "Command kinds do not match"
       in
+      let rec caller_depth = function
+        None -> 0
+      | Some {bb_caller} -> 1 + caller_depth bb_caller
+      in
+      let terminator_fn_name i_bb =
+        match i_bb#terminator.kind with
+          Call {func=Constant {const=Val {const_value=ZeroSized; ty={kind=FnDef {id={name}}}}}} ->
+            Some (canonicalize_def_path (canonicalize_item_name name))
+        | _ -> None
+      in
+      let fn0_opt = if ss_i0 = [] then terminator_fn_name i_bb0 else None in
+      let fn1_opt = if ss_i1 = [] then terminator_fn_name i_bb1 else None in
+      let is_verif_deref_ref =
+        match ss_i0, ss_i1 with
+          Ref {place={projection=[Deref]}}::_, _ -> false
+        | _, Ref {place={projection=[Deref]}}::_ -> fn0_opt <> None && (fn0_opt = terminator_fn_name i_bb1 || match terminator_fn_name i_bb1 with Some fn1 -> List.mem_assoc fn1 bodies1 && not (List.mem_assoc fn1 bodies0) | None -> false)
+        | _ -> false
+      in
+      let can_inline_0 =
+        not is_verif_deref_ref &&
+        match fn0_opt with
+          Some fn0 -> fn0_opt <> fn1_opt && caller_depth i_bb0#id.bb_caller < 6 && List.mem_assoc fn0 bodies0
+        | None -> false
+      in
+      let can_inline_1 =
+        not is_verif_deref_ref &&
+        match fn1_opt with
+          Some fn1 -> fn0_opt <> fn1_opt && caller_depth i_bb1#id.bb_caller < 6 && List.mem_assoc fn1 bodies1 && not (List.mem_assoc fn1 bodies0)
+        | None -> false
+      in
+      if can_inline_1 then
+        let (env1, opnds1, i_bb1, i_s1, ss_i1) = process_commands ~force_inline:true bodies1 env1 opnds1 i_bb1 i_s1 ss_i1 in
+        check_codepos_refines_codepos env0 opnds0 i_bb0 i_s0 ss_i0 env1 opnds1 i_bb1 i_s1 ss_i1
+      else if can_inline_0 then
+        let (env0, opnds0, i_bb0, i_s0, ss_i0) = process_commands ~force_inline:true bodies0 env0 opnds0 i_bb0 i_s0 ss_i0 in
+        check_codepos_refines_codepos env0 opnds0 i_bb0 i_s0 ss_i0 env1 opnds1 i_bb1 i_s1 ss_i1
+      else
       match ss_i0, ss_i1 with
       | _, [] ->
         begin match i_bb1#terminator with
