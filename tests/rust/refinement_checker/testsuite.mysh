@@ -64,4 +64,6 @@ begin_parallel
   !refinement-checker raw-ptr-local_orig.rs raw-ptr-local_verified_bad1.rs
   !refinement-checker raw-ptr-local_orig.rs raw-ptr-local_verified_bad2.rs
   !refinement-checker raw-ptr-local_orig.rs raw-ptr-local_verified_bad3.rs
+  refinement-checker nested_fn_orig.rs nested_fn_verified.rs
+  !refinement-checker nested_fn_orig.rs nested_fn_verified_bad.rs
 end_parallel
