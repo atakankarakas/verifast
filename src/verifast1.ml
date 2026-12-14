@@ -3526,7 +3526,10 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
         end else
           find rest
       in
-      find eqs
+      let r = find eqs in
+      if dbg_inferred && String.length traitName >= 2 && (String.sub traitName 0 2 = "Fn" || (let n = String.length traitName in let rec has i = i + 4 <= n && (String.sub traitName i 4 = "::Fn" || has (i + 1)) in has 0)) then
+        dbg (Printf.sprintf "VFDBG proj %s eqs=%d -> %s" (string_of_type (ProjectionType (t, traitName, traitArgs, assocTypeName))) (List.length eqs) (match r with Some rhs -> string_of_type rhs | None -> "None"));
+      r
   | _ -> None
   
   (* If [unify_strict t1 t2] returns [true], then t1 and t2 must have the same typeid.
@@ -6777,6 +6780,7 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
       None ->
       let typeid_term = mk_typeid_term (Printf.sprintf "placeholder_%d" (Oo.id obj)) in
       if dbg_inferred then dbg (Printf.sprintf "VFDBG placeholder %d at %s" (Oo.id obj) (string_of_loc l));
+      if dbg_inferred then dbg ("VFDBG pstack " ^ String.concat " <- " (String.split_on_char '\n' (Printexc.raw_backtrace_to_string (Printexc.get_callstack 40))));
       let resolve tp = ctxt#assert_term (ctxt#mk_eq typeid_term (typeid_of_core_core l msg (env @ !current_stmt_env) tp)) in
       Hashtbl.replace inferred_type_typeids obj (typeid_term, (fun tn -> List.mem_assoc (tparam_typeid_varname tn) env), resolve);
       typeid_term
