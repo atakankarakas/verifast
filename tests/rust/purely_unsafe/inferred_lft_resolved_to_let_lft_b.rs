@@ -18,7 +18,7 @@ unsafe fn id<T>(v: T) -> T
     v
 }
 
-fn main()
+unsafe fn let_lft_block()
 //@ req thread_token(?t);
 //@ ens thread_token(t);
 {
