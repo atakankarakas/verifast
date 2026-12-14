@@ -58,6 +58,7 @@ cd purely_unsafe
   verifast -ignore_unwind_paths box_deref_through_ref.rs
   verifast scalars.rs
   verifast -extern_spec std=extern_spec_prim_impls.rsspec extern_spec_prim_impls.rs
+  verifast bool_bitwise_ops.rs
   verifast -ignore_unwind_paths alloc.rs
   verifast -ignore_unwind_paths reborrow_imm_local_ref.rs
   verifast -ignore_unwind_paths reverse.rs
