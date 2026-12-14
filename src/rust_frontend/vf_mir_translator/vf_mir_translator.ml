@@ -8341,7 +8341,11 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
     trait_impls
     |> Util.flatmap
          (fun { of_trait; gen_args; self_ty; generics; clauses; items } ->
-           if self_ty = "" then [] else
+           (* An impl for a reference type is exported only for its associated types. An impl for a primitive type
+              also has an empty [self_ty]; its functions are specialisations of the trait's functions. *)
+           match gen_args with
+           | { kind = D.Type { kind = Ref _ } } :: _ -> []
+           | _ ->
            items
            |> List.filter (fun (it : D.trait_impl_item) -> it.assoc_ty = D.Nothing)
            |> List.map
