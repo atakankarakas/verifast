@@ -3665,7 +3665,15 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
             let size = Option.get (pointee_array_size_of_local src_id) in
             let* elem_ty_info = translate_decoded_ty elem_ty_cpn loc in
             let elem_vf_ty = elem_ty_info.vf_ty in
-            let* len_expr = translate_ty_const size loc in
+            let* len_expr =
+              match (size.kind : D.const_kind) with
+              | Param { name } ->
+                  (* A const generic length `N` is the VeriFast type parameter `N`, whose value is
+                     `int_of_const(typeid(N))` (see `translate_array_ty`). *)
+                  Ok (Ast.CastExpr (loc, Ast.ManifestTypeExpr (loc, Ast.Int (Ast.Unsigned, Ast.PtrRank)),
+                    Ast.CallExpr (loc, "int_of_const", [], [], [Ast.LitPat (Ast.Typeid (loc, Ast.TypeExpr (Ast.IdentTypeExpr (loc, None, name))))], Static)))
+              | _ -> translate_ty_const size loc
+            in
             let src_expr = Ast.Var (loc, src_id) in
             Ok (`TrRvalueExpr
               (result_of_outcome loc
