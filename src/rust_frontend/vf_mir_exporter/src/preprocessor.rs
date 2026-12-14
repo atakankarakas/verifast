@@ -86,6 +86,7 @@ impl GhostRange {
     }
     pub fn set_span(&mut self, source_file_start_pos: rustc_span::BytePos) {
         use rustc_span::{BytePos, Span, SyntaxContext};
+        self.end_of_preceding_token.byte_pos += source_file_start_pos.0;
         self.span = if self.is_dummy() {
             None
         } else {
@@ -460,7 +461,7 @@ pub fn preprocess(
                                         if ghost_range.in_fn_body {
                                             is_ghost_cmd = match cs.peek() {
                                                 Some(':'|'~') => false,
-                                                _ => true,
+                                                _ => !output.trim_end().ends_with('|'),
                                             };
                                             if is_ghost_cmd {
                                                 if !read_only {

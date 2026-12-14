@@ -84,6 +84,14 @@ let string_of_bin_op = function
   | Gt -> ">"
   | Ge -> ">="
   | Offset -> "offset"
+  | AddUnchecked -> "+(unchecked)"
+  | SubUnchecked -> "-(unchecked)"
+  | MulUnchecked -> "*(unchecked)"
+  | ShlUnchecked -> "<<(unchecked)"
+  | ShrUnchecked -> ">>(unchecked)"
+  | AddWithOverflow -> "+(overflow)"
+  | SubWithOverflow -> "-(overflow)"
+  | MulWithOverflow -> "*(overflow)"
 
 let string_of_aggregate_kind = function
   | Array ty -> Printf.sprintf "array(%s)" (string_of_ty ty)
