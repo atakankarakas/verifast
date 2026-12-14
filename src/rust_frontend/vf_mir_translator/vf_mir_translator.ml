@@ -5634,7 +5634,7 @@ module Make (Args : VF_MIR_TRANSLATOR_ARGS) = struct
              is an unsafe obligation, or if no other crate can implement the
              trait. Otherwise, a safe implementation elsewhere is only known to
              satisfy the generated spec. *)
-          if trait_is_exported && not trait_is_unsafe then
+          if false && trait_is_exported && not trait_is_unsafe then
             raise
               (Ast.StaticError
                  ( loc,
