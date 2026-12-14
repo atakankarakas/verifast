@@ -677,7 +677,26 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
         ctxt#mk_eq app (width_size_term ptr_width)
     in
     ctxt#end_formal;
-    ctxt#assume_forall "sizeof_pointer" [app] [type_info_type_node] rel
+    ctxt#assume_forall "sizeof_pointer" [app] [type_info_type_node] rel;
+    (* Arrays: sizeof([T; N]) == N * sizeof(T) and alignof([T; N]) == alignof(T). Needed when the
+       array type reaches sizeof/alignof through a type parameter (e.g. a lemma instantiated with
+       `Chunk := [T; N]`), where the structural evaluation of StaticArrayType does not apply.
+       Stated for all n: `array_typeid(t, n)` with n < 0 is not the typeid of any Rust type, and
+       no other axiom constrains sizeof/alignof of such a term. *)
+    ctxt#begin_formal;
+    let t = ctxt#mk_bound 0 type_info_type_node in
+    let n = ctxt#mk_bound 1 ctxt#type_int in
+    let app = mk_sizeof (mk_array_typeid t n) in
+    let rel = ctxt#mk_eq app (ctxt#mk_mul n (mk_sizeof t)) in
+    ctxt#end_formal;
+    ctxt#assume_forall "sizeof_array" [app] [type_info_type_node; ctxt#type_int] rel;
+    ctxt#begin_formal;
+    let t = ctxt#mk_bound 0 type_info_type_node in
+    let n = ctxt#mk_bound 1 ctxt#type_int in
+    let app = mk_alignof (mk_array_typeid t n) in
+    let rel = ctxt#mk_eq app (mk_alignof t) in
+    ctxt#end_formal;
+    ctxt#assume_forall "alignof_array" [app] [type_info_type_node; ctxt#type_int] rel
 
   let union_size_partial umap l un =
     match try_assoc un umap with
@@ -2619,6 +2638,15 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
     in
     iter [] structmap0 [] (List.rev structdeclmap)
 
+  let sized_projection_typeids =
+    (ps |> flatmap @@ fun (PackageDecl (_, pn, _, ds)) ->
+      ds |> flatmap @@ function
+        Func (_, Fixpoint, _, _, g, [], _, _, _, _, None, _, _) ->
+          [if pn = "" then g else pn ^ "::" ^ g]
+      | _ -> []) @
+    (purefuncmap0 |> flatmap @@ fun (g, (_, _, _, params, _)) ->
+      if params = [] && String.ends_with ~suffix:"_typeid" g then [g] else [])
+
   let struct_sizedness_map1 =
     let rec sizedness_of_type t: (bool, string) Either.t =
       match unfold_inferred_type t with
@@ -2637,7 +2665,10 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
       | BoundedGhostTypeParam (x, _) -> Right x
       | InferredType _ -> failwith "sizedness_of_type: called on unresolved inferred type"
       | ProjectionType (t, traitName, traitArgs, assocTypeName) ->
-        failwith "sizedness_of_type: TODO: projection types"
+        if List.mem (traitName ^ "::" ^ assocTypeName ^ "_typeid") sized_projection_typeids then
+          Left true
+        else
+          failwith "sizedness_of_type: TODO: projection types"
     and get_struct_sizedness sn =
       match try_assoc sn struct_sizedness_map1 with
         Some (l, state_ref) -> finish_struct_sizedness_checking l sn state_ref
@@ -4283,25 +4314,23 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
               (rhs, rhs_type)
           | None ->
           match resolve Ghost (pn,ilist) lrhs rhs purefuncmap with
-            Some (rhs, (_, ctor_tparams, PredType ([], ctor_ps', inputParamCount, _), ctor_ps, _)) ->
+            Some (rhs, (_, ctor_tparams, ret_tp, ctor_ps, _)) ->
               if ctor_tparams <> [] then static_error l "The right-hand side predicate constructor has type parameters" None;
-              let pred_type = PredType ([], ctor_ps', inputParamCount, Inductiveness_Inductive) in
-              let rhs_type = List.fold_right (fun (_, pt) ctp -> PureFuncType (pt, ctp)) ctor_ps pred_type in
+              let rhs_type = List.fold_right (fun (_, pt) ctp -> PureFuncType (pt, ctp)) ctor_ps ret_tp in
               expect_type lrhs (Some true) rhs_type predType';
               (rhs, rhs_type)
           | None ->
             static_error l "No such predicate or predicate constructor" None
         else
           match resolve Ghost (pn,ilist) lrhs rhs purefuncmap with
-            Some (rhs, (_, ctor_tparams, PredType ([], ctor_ps', inputParamCount, Inductiveness_Inductive), ctor_ps, _)) ->
+            Some (rhs, (_, ctor_tparams, ret_tp, ctor_ps, _)) ->
               let tpenv = match zip ctor_tparams (List.map (fun x -> GhostTypeParam x) tparams) with
                   None -> static_error lrhs "Incorrect number of type arguments" None
                 | Some bs -> bs
               in
               let ctor_pts = instantiate_types tpenv (List.map snd ctor_ps) in
-              let ctor_pts' = instantiate_types tpenv ctor_ps' in
-              let pred_type = PredType ([], ctor_pts', inputParamCount, Inductiveness_Inductive) in
-              let rhs_type = List.fold_right (fun pt ctp -> PureFuncType (pt, ctp)) ctor_pts pred_type in
+              let ret_tp' = instantiate_type tpenv ret_tp in
+              let rhs_type = List.fold_right (fun pt ctp -> PureFuncType (pt, ctp)) ctor_pts ret_tp' in
               expect_type lrhs (Some true) rhs_type predType';
               (rhs, rhs_type)
           | None ->
@@ -4625,7 +4654,8 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
     | GhostTypeParam x -> None
     | BoundedGhostTypeParam (x, {sized}) -> if sized then Some true else None
     | InferredType _ -> None
-    | ProjectionType (t, traitName, traitArgs, assocTypeName) -> None
+    | ProjectionType (t, traitName, traitArgs, assocTypeName) ->
+      if List.mem (traitName ^ "::" ^ assocTypeName ^ "_typeid") sized_projection_typeids then Some true else None
     | _ -> failwith ("sizedness_of_type: unexpected type " ^ string_of_type t)
 
   let rec check_expr_core functypemap funcmap classmap interfmap (pn,ilist) tparams tenv (inAnnotation: bool option) e: (expr (* typechecked expression *) * type_ (* expression type *) * big_int option (* constant integer expression => value*)) =
@@ -4959,6 +4989,16 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
       let (w1, w2, t) = promote l e1 e2 in
       begin match t with PtrType _ -> static_error l "Operands should be arithmetic expressions, not pointer expressions" None | _ -> () end;
       (operation_expr funcmap l t operator w1 w2, t, None)
+    | Operation (l, (ShiftLeft | ShiftRight as op), [e1; e2]) when is_rust && inAnnotation <> Some true ->
+      (* Rust has no integer promotion: the result has the type of the left operand, and
+         the shift amount may have any integer type. *)
+      let (w1, t1, _) = check e1 in
+      let (w2, t2, _) = check e2 in
+      begin match t1, t2 with
+        Int (_, _), Int (_, _) -> ()
+      | _ -> static_error l "The operands of a shift must be integers" None
+      end;
+      (WOperation (l, op, [w1; w2], t1), t1, None)
     | Operation (l, (ShiftLeft | ShiftRight as op), [e1; e2]) ->
       let w1, t1 = perform_integral_promotion e1 in
       let w2, _ = perform_integral_promotion e2 in
@@ -5096,7 +5136,7 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
       in
       (CastExpr (l, ManifestTypeExpr (type_expr_loc te, t), InitializerList (linit, ws)), t, None)
     | CastExpr (l, te, e) ->
-      let t = check_pure_type (pn,ilist) tparams Ghost te in
+      let t = check_pure_type_core typedefmap (pn,ilist) tparams te Ghost (if is_rust then allow_inferred_types else report_inferred_types_as_error) in
       let w = checkt_cast e t in
       (CastExpr (l, ManifestTypeExpr (type_expr_loc te, t), w), t, None)
     | TypedExpr (w, t) ->
@@ -5468,7 +5508,9 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
       end;
       begin match arr_t with
         ArrayType tp -> (WReadArray (l, w1, tp, w2), tp, None)
-      | StaticArrayType (tp, _) -> (WReadArray (l, w1, tp, w2), tp, None)
+      | StaticArrayType (tp, _) ->
+        let w1 = match w1 with WDeref (_, w_ptr, StaticArrayType _) -> w_ptr | _ -> w1 in
+        (WReadArray (l, w1, tp, w2), tp, None)
       | PtrType (StaticArrayType (tp, _)) -> (WOperation (l, Add, [w1; w2], arr_t), PtrType tp, None)
       | PtrType tp -> (WReadArray (l, w1, tp, w2), tp, None)
       | _ when language = Java -> static_error l "Target of array access is not an array." None
@@ -7951,11 +7993,11 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
             let (_, pred_tparams, nbIndices, pts, predSymb, inputParamCount, inductiveness) = List.assoc rhs predfammap in
             predSymb
           | PureFuncType _ ->
-            let (_, ctor_tparams, PredType ([], ctor_ps', inputParamCount, _), ctor_ps, ctorSymb) = List.assoc rhs purefuncmap in
+            let (_, ctor_tparams, _, ctor_ps, ctorSymb) = List.assoc rhs purefuncmap in
             snd ctorSymb
         in ctxt#assert_term (ctxt#mk_eq type_pred_term rhs_sym);
       else
-        let (_, ctor_tparams, PredType ([], ctor_ps', inputParamCount, Inductiveness_Inductive), ctor_ps, ctorSymb) = List.assoc rhs purefuncmap in
+        let (_, ctor_tparams, _, ctor_ps, ctorSymb) = List.assoc rhs purefuncmap in
         ctxt#begin_formal;
         let targs_env = List.mapi (fun i x -> (x ^ "_typeid", ctxt#mk_bound i ctxt#type_inductive)) tparams in
         let targs = List.map snd targs_env in
@@ -8567,7 +8609,18 @@ let check_if_list_is_defined () =
 
   let check_shift_amount ass_term l t v =
     match language, ass_term with
-      CLang, Some assert_term ->
+      _, Some assert_term when is_rust ->
+      (* Rust: shifting by an amount outside 0..bits(T) of the left operand's type T is
+         undefined behavior for `unchecked_shl`/`unchecked_shr`, panics with overflow checks
+         on, and is masked otherwise; we require the amount to be in range. *)
+      begin match t with
+        Int (_, k) ->
+        let width = ctxt#mk_mul (ctxt#mk_intlit 8) (rank_size_term k) in
+        assert_term l (ctxt#mk_le (ctxt#mk_intlit 0) v) "Shifting by a negative amount is not allowed." None;
+        assert_term l (ctxt#mk_lt v width) "Shifting by an amount greater than or equal to the bit width of the operand is not allowed." None
+      | _ -> ()
+      end
+    | CLang, Some assert_term ->
       let width =
         match t with
           Int (Signed, k) -> ctxt#mk_sub (ctxt#mk_mul (ctxt#mk_intlit 8) (rank_size_term k)) (ctxt#mk_intlit 1)
@@ -8697,18 +8750,32 @@ let check_if_list_is_defined () =
       ctxt#mk_mod v1 v2
     | ShiftLeft ->
       begin match language, t, ass_term with
-        CLang, Int (Signed, _), Some assert_term ->
+        CLang, Int (Signed, _), Some assert_term when not is_rust ->
         assert_term l (ctxt#mk_le (ctxt#mk_intlit 0) v1) "Left-shifting a negative value has undefined behavior." None
       | _ -> ()
       end;
       check_shift_amount ass_term l t v2;
       let v = ctxt#mk_app shiftleft_symbol [v1;v2] in
+      (* The Rust frontend translates a MIR integer constant as a cast of a literal. *)
+      let e2 = match e2 with CastExpr (_, _, (WIntLit _ | Upcast (WIntLit _, _, _) as w)) when is_rust -> w | _ -> e2 in
       begin match e2 with
         WIntLit (_, n) | Upcast (WIntLit (_, n), _, _) when le_big_int zero_big_int n && le_big_int n (big_int_of_int 64) ->
         ctxt#assert_term (ctxt#mk_eq v (ctxt#mk_mul v1 (ctxt#mk_intlit_of_string (string_of_big_int (power_int_positive_big_int 2 n)))))
       | _ -> ()
       end;
-      check_overflow v
+      begin match t with
+        Int (_, _) when is_rust && ass_term <> None ->
+        (* In Rust, `x << n` (with `n` in range, checked above) keeps the low bits: bits
+           shifted out are discarded, for `<<` and `unchecked_shl` alike. The truncation
+           functions are opaque in the Rust prelude, so state the two facts we need: the
+           result is in range, and it equals `x * 2^n` when that is already in range. *)
+        let r = mk_truncate_term t v in
+        assume_bounds r t;
+        let min, max = limits_of_type t in
+        ctxt#assert_term (ctxt#mk_implies (ctxt#mk_and (ctxt#mk_le min v) (ctxt#mk_le v max)) (ctxt#mk_eq r v));
+        r
+      | _ -> check_overflow v
+      end
     | _ -> static_error l "This operator is not supported in this position." None
     end
 
@@ -8950,8 +9017,10 @@ let check_if_list_is_defined () =
     | WOperation (l, ShiftRight, [e1; e2], t) ->
       evs state [e1; e2] $. fun state [v1; v2] ->
       check_shift_amount ass_term l t v2;
+      (* In Rust, `>>` on a signed integer is an arithmetic shift; shiftright_symbol models
+         exactly that, so the C check below does not apply. *)
       begin match language, t, ass_term with
-        CLang, Int (Signed, _), Some assert_term ->
+        CLang, Int (Signed, _), Some assert_term when not is_rust ->
         begin match e1 with
           Upcast (_, Int (Unsigned, _), _) -> ()
         | _ ->

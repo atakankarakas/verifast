@@ -2204,10 +2204,11 @@ module VerifyExpr(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
     consume_chunk rules h [] [] [] [] l (call_perm__symb, true) [] real_unit real_unit_pat (Some 2) [TermPat currentThread; TermPat t] $. fun _ h _ _ _ _ _ _ ->
     cont h
 
-  let is_lifetime tp =
+  let rec is_lifetime tp =
     match tp with
       StaticLifetime -> true
     | GhostTypeParam x when String.starts_with ~prefix:"'" x -> true
+    | InferredType (_, {contents = EqConstraint t'}) -> is_lifetime t'
     | _ -> false
   
   let verify_call funcmap eval_h l (pn, ilist) xo g targs pats (callee_tparams_with_bounds, tr, ps, funenv, pre, post, epost, terminates, dynamic_dispatch) pure is_upcall target_class leminfo sizemap h tparams tenv ghostenv env cont econt =
