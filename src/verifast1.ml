@@ -677,7 +677,26 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
         ctxt#mk_eq app (width_size_term ptr_width)
     in
     ctxt#end_formal;
-    ctxt#assume_forall "sizeof_pointer" [app] [type_info_type_node] rel
+    ctxt#assume_forall "sizeof_pointer" [app] [type_info_type_node] rel;
+    (* Arrays: sizeof([T; N]) == N * sizeof(T) and alignof([T; N]) == alignof(T). Needed when the
+       array type reaches sizeof/alignof through a type parameter (e.g. a lemma instantiated with
+       `Chunk := [T; N]`), where the structural evaluation of StaticArrayType does not apply.
+       Stated for all n: `array_typeid(t, n)` with n < 0 is not the typeid of any Rust type, and
+       no other axiom constrains sizeof/alignof of such a term. *)
+    ctxt#begin_formal;
+    let t = ctxt#mk_bound 0 type_info_type_node in
+    let n = ctxt#mk_bound 1 ctxt#type_int in
+    let app = mk_sizeof (mk_array_typeid t n) in
+    let rel = ctxt#mk_eq app (ctxt#mk_mul n (mk_sizeof t)) in
+    ctxt#end_formal;
+    ctxt#assume_forall "sizeof_array" [app] [type_info_type_node; ctxt#type_int] rel;
+    ctxt#begin_formal;
+    let t = ctxt#mk_bound 0 type_info_type_node in
+    let n = ctxt#mk_bound 1 ctxt#type_int in
+    let app = mk_alignof (mk_array_typeid t n) in
+    let rel = ctxt#mk_eq app (mk_alignof t) in
+    ctxt#end_formal;
+    ctxt#assume_forall "alignof_array" [app] [type_info_type_node; ctxt#type_int] rel
 
   let union_size_partial umap l un =
     match try_assoc un umap with
@@ -3453,11 +3472,62 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
       (* We ignore lifetimes *)
       if x1 <> "" && x1.[0] = '\'' || x2 <> "" && x2.[0] = '\'' then true else x1 = x2
     | (Slice t1, Slice t2) -> unify_relaxed t1 t2
+    | (ProjectionType (tp1, tn1, args1, a1) as p1, t2) ->
+      begin match try_reduce_projection p1 with
+        Some p1' -> unify_relaxed p1' t2
+      | None ->
+        match t2 with
+          ProjectionType (tp2, tn2, args2, a2) ->
+          (tn1 = tn2 && a1 = a2 && unify_relaxed tp1 tp2 && List.length args1 = List.length args2 && List.for_all2 unify_relaxed args1 args2) ||
+          (match try_reduce_projection t2 with Some p2' -> unify_relaxed p1 p2' | None -> false)
+        | _ -> false
+      end
+    | (t1, (ProjectionType _ as p2)) ->
+      begin match try_reduce_projection p2 with
+        Some p2' -> unify_relaxed t1 p2'
+      | None -> false
+      end
     | (t1, t2) -> t1 = t2
+
+  and can_unify_strict t1 t2 =
+    t1 == t2 ||
+    match (unfold_inferred_type t1, unfold_inferred_type t2) with
+      (InferredType _, _) | (_, InferredType _) -> true
+    | (InductiveType (i1, args1), InductiveType (i2, args2)) ->
+      i1 = i2 && List.length args1 = List.length args2 && List.for_all2 can_unify_strict args1 args2
+    | (StructType (s1, args1), StructType (s2, args2)) ->
+      s1 = s2 && List.length args1 = List.length args2 && List.for_all2 can_unify_strict args1 args2
+    | (PureFuncType (d1, r1), PureFuncType (d2, r2)) -> can_unify_strict d1 d2 && can_unify_strict r1 r2
+    | (ArrayType t1, ArrayType t2) -> can_unify_strict t1 t2
+    | (StaticArrayType (t1, n1), StaticArrayType (t2, n2)) -> can_unify_strict t1 t2 && can_unify_strict n1 n2
+    | (PtrType t1, PtrType t2) -> can_unify_strict t1 t2
+    | (RustRefType (lft1, mut1, t1), RustRefType (lft2, mut2, t2)) -> can_unify_strict lft1 lft2 && mut1 = mut2 && can_unify_strict t1 t2
+    | ((GhostTypeParam x1|BoundedGhostTypeParam (x1, _)), (GhostTypeParam x2|BoundedGhostTypeParam (x2, _))) -> x1 = x2
+    | (Slice t1, Slice t2) -> can_unify_strict t1 t2
+    | (t1, t2) -> t1 = t2
+
+  and try_reduce_projection = function
+    ProjectionType (t, traitName, traitArgs, assocTypeName) ->
+      let eqs =
+        match unfold_inferred_type t with
+          BoundedGhostTypeParam (x, bounds) -> bounds.eqs @ (lookup_tparam_bounds x).eqs
+        | GhostTypeParam x -> (lookup_tparam_bounds x).eqs
+        | _ -> []
+      in
+      let rec find = function
+        [] -> None
+      | ((tn', args', assoc'), rhs)::rest ->
+        if tn' = traitName && assoc' = assocTypeName && List.length args' = List.length traitArgs && List.for_all2 can_unify_strict traitArgs args' then begin
+          if List.for_all2 unify_strict traitArgs args' then Some rhs else find rest
+        end else
+          find rest
+      in
+      find eqs
+  | _ -> None
   
   (* If [unify_strict t1 t2] returns [true], then t1 and t2 must have the same typeid.
    * unify_strict is used to match heap chunk type arguments if uppercase_type_params_carry_typeid. *)
-  let rec unify_strict t1 t2 =
+  and unify_strict t1 t2 =
     t1 == t2 ||
     match (unfold_inferred_type t1, unfold_inferred_type t2) with
       (InferredType (obj1, state1), InferredType (obj2, state2)) ->
@@ -3484,6 +3554,21 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
     | (PtrType _, InlineFuncType _) -> true
     | ((GhostTypeParam x1|BoundedGhostTypeParam (x1, _)), (GhostTypeParam x2|BoundedGhostTypeParam (x2, _))) -> x1 = x2
     | (Slice t1, Slice t2) -> unify_strict t1 t2
+    | (ProjectionType (tp1, tn1, args1, a1) as p1, t2) ->
+      begin match try_reduce_projection p1 with
+        Some p1' -> unify_strict p1' t2
+      | None ->
+        match t2 with
+          ProjectionType (tp2, tn2, args2, a2) ->
+          (tn1 = tn2 && a1 = a2 && unify_strict tp1 tp2 && List.length args1 = List.length args2 && List.for_all2 unify_strict args1 args2) ||
+          (match try_reduce_projection t2 with Some p2' -> unify_strict p1 p2' | None -> false)
+        | _ -> false
+      end
+    | (t1, (ProjectionType _ as p2)) ->
+      begin match try_reduce_projection p2 with
+        Some p2' -> unify_strict t1 p2'
+      | None -> false
+      end
     | (t1, t2) -> t1 = t2
 
   let unify t1 t2 = if uppercase_type_params_carry_typeid then unify_strict t1 t2 else unify_relaxed t1 t2
@@ -4959,6 +5044,16 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
       let (w1, w2, t) = promote l e1 e2 in
       begin match t with PtrType _ -> static_error l "Operands should be arithmetic expressions, not pointer expressions" None | _ -> () end;
       (operation_expr funcmap l t operator w1 w2, t, None)
+    | Operation (l, (ShiftLeft | ShiftRight as op), [e1; e2]) when is_rust && inAnnotation <> Some true ->
+      (* Rust has no integer promotion: the result has the type of the left operand, and
+         the shift amount may have any integer type. *)
+      let (w1, t1, _) = check e1 in
+      let (w2, t2, _) = check e2 in
+      begin match t1, t2 with
+        Int (_, _), Int (_, _) -> ()
+      | _ -> static_error l "The operands of a shift must be integers" None
+      end;
+      (WOperation (l, op, [w1; w2], t1), t1, None)
     | Operation (l, (ShiftLeft | ShiftRight as op), [e1; e2]) ->
       let w1, t1 = perform_integral_promotion e1 in
       let w2, _ = perform_integral_promotion e2 in
@@ -5754,6 +5849,8 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
         begin match (t, t0) with
         | _ when t = t0 -> w
         | (ObjType _, ObjType _) when isCast -> w
+        | (PtrType (StaticArrayType (_, LiteralConstType n))|RustRefType (_, _, StaticArrayType (_, LiteralConstType n))), (PtrType (Slice elem0)|RustRefType (_, _, Slice elem0)) when is_rust && isCast ->
+          WPureFunCall (expr_loc w, "std::verifast::unsize_array_to_slice", [elem0], [w; wintlit (expr_loc w) (Z.to_big_int n)])
         | (PtrType pointeeType|RustRefType (_, _, pointeeType)), (PtrType pointeeType0|RustRefType (_, _, pointeeType0)) when isCast ->
           if is_rust then
             (* We might need to strip metadata *)
@@ -6589,9 +6686,23 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
   let int_of_const_symb = lazy_purefuncsymb "int_of_const"
   let const_of_int_symb = lazy_purefuncsymb "const_of_int"
 
+  let type_projection_symbs = Hashtbl.create 16
   let typeid_of_type_projection traitName traitArg_typeids assocTypeName t0_typeid =
     let g = Printf.sprintf "%s::%s_typeid" traitName assocTypeName in
-    mk_app (get_pure_func_symb g) (traitArg_typeids @ [t0_typeid])
+    let args = traitArg_typeids @ [t0_typeid] in
+    match List.assoc_opt g purefuncmap with
+      Some (_, _, _, _, symb) -> mk_app symb args
+    | None ->
+      let symb =
+        match Hashtbl.find_opt type_projection_symbs g with
+          Some symb -> symb
+        | None ->
+          let arg_types = List.map (fun _ -> type_info_type_node) args in
+          let symb = mk_symbol g arg_types type_info_type_node Uninterp in
+          Hashtbl.add type_projection_symbs g symb;
+          symb
+      in
+      ctxt#mk_app symb args
 
   let rec typeid_of_core_core l msg env t =
   match unfold_inferred_type t with
@@ -6931,7 +7042,8 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
   let mk_ptr_address p = if language = Java then p else ctxt#mk_app (ptr_address ()) [p]
   let mk_ptr_metadata p = if is_rust then ctxt#mk_app (ptr_metadata ()) [p] else real_unit
 
-  let assume_bounds term (tp: type_) = 
+  let prover_convert_term_ref = ref (fun term _ _ -> term)
+  let rec assume_bounds term (tp: type_) = 
     match tp with
       Int (_, _) ->
       let min, max = limits_of_type tp in
@@ -6945,6 +7057,18 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
         let len = ctxt#mk_app (fst (ptr_len_symb ())) [term] in
         let _, usize_max = limits_of_type (Int (Unsigned, PtrRank)) in
         ctxt#assert_term (ctxt#mk_and (ctxt#mk_le int_zero_term len) (ctxt#mk_le len usize_max))
+      | _ -> ()
+      end
+    | StructType (sn, targs) when dialect = Some Rust && String.length sn >= 10 && String.sub sn 0 10 = "std_tuple_" ->
+      begin match try_assoc sn structmap, try_assoc sn struct_accessor_map with
+        Some (_, tparams, Some (_, fds, _), _, _), Some (_, _, getters, _, _) ->
+        let tpenv = List.combine tparams targs in
+        List.iter2
+          (fun (_, (_, gh, ftp, _, _)) (_, getter) ->
+            if gh = Real then
+              let ftp' = instantiate_type tpenv ftp in
+              assume_bounds (!prover_convert_term_ref (ctxt#mk_app getter [term]) ftp ftp') ftp')
+          fds getters
       | _ -> ()
       end
     | _ -> ()
@@ -7292,6 +7416,9 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
               | Some bs -> (targs, bs, [])
           in
           if List.length ps0 <> List.length ts0 then static_error l "Incorrect number of indexes." None;
+          (* The arguments of a generic predicate constructor have types that mention
+             its type parameters, like the predicate's own parameters. *)
+          let ts0 = List.map (instantiate_type tpenv) ts0 in
           let (wps0, tenv) = check_pats (pn,ilist) l tparams tenv ts0 ps0 in
           let xs' = List.map (instantiate_type tpenv) xs in
           let (wps, tenv) = check_pats (pn,ilist) l tparams tenv xs' ps in
@@ -8076,6 +8203,7 @@ module VerifyProgram1(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
   
   let prover_convert_term term t t0 =
     if t = t0 then term else convert_provertype term (provertype_of_type t) (provertype_of_type t0)
+  let () = prover_convert_term_ref := prover_convert_term
 
   let nil_symb = lazy_purefuncsymb "nil"
   
@@ -8567,7 +8695,18 @@ let check_if_list_is_defined () =
 
   let check_shift_amount ass_term l t v =
     match language, ass_term with
-      CLang, Some assert_term ->
+      _, Some assert_term when is_rust ->
+      (* Rust: shifting by an amount outside 0..bits(T) of the left operand's type T is
+         undefined behavior for `unchecked_shl`/`unchecked_shr`, panics with overflow checks
+         on, and is masked otherwise; we require the amount to be in range. *)
+      begin match t with
+        Int (_, k) ->
+        let width = ctxt#mk_mul (ctxt#mk_intlit 8) (rank_size_term k) in
+        assert_term l (ctxt#mk_le (ctxt#mk_intlit 0) v) "Shifting by a negative amount is not allowed." None;
+        assert_term l (ctxt#mk_lt v width) "Shifting by an amount greater than or equal to the bit width of the operand is not allowed." None
+      | _ -> ()
+      end
+    | CLang, Some assert_term ->
       let width =
         match t with
           Int (Signed, k) -> ctxt#mk_sub (ctxt#mk_mul (ctxt#mk_intlit 8) (rank_size_term k)) (ctxt#mk_intlit 1)
@@ -8697,18 +8836,32 @@ let check_if_list_is_defined () =
       ctxt#mk_mod v1 v2
     | ShiftLeft ->
       begin match language, t, ass_term with
-        CLang, Int (Signed, _), Some assert_term ->
+        CLang, Int (Signed, _), Some assert_term when not is_rust ->
         assert_term l (ctxt#mk_le (ctxt#mk_intlit 0) v1) "Left-shifting a negative value has undefined behavior." None
       | _ -> ()
       end;
       check_shift_amount ass_term l t v2;
       let v = ctxt#mk_app shiftleft_symbol [v1;v2] in
+      (* The Rust frontend translates a MIR integer constant as a cast of a literal. *)
+      let e2 = match e2 with CastExpr (_, _, (WIntLit _ | Upcast (WIntLit _, _, _) as w)) when is_rust -> w | _ -> e2 in
       begin match e2 with
         WIntLit (_, n) | Upcast (WIntLit (_, n), _, _) when le_big_int zero_big_int n && le_big_int n (big_int_of_int 64) ->
         ctxt#assert_term (ctxt#mk_eq v (ctxt#mk_mul v1 (ctxt#mk_intlit_of_string (string_of_big_int (power_int_positive_big_int 2 n)))))
       | _ -> ()
       end;
-      check_overflow v
+      begin match t with
+        Int (_, _) when is_rust && ass_term <> None ->
+        (* In Rust, `x << n` (with `n` in range, checked above) keeps the low bits: bits
+           shifted out are discarded, for `<<` and `unchecked_shl` alike. The truncation
+           functions are opaque in the Rust prelude, so state the two facts we need: the
+           result is in range, and it equals `x * 2^n` when that is already in range. *)
+        let r = mk_truncate_term t v in
+        assume_bounds r t;
+        let min, max = limits_of_type t in
+        ctxt#assert_term (ctxt#mk_implies (ctxt#mk_and (ctxt#mk_le min v) (ctxt#mk_le v max)) (ctxt#mk_eq r v));
+        r
+      | _ -> check_overflow v
+      end
     | _ -> static_error l "This operator is not supported in this position." None
     end
 
@@ -8950,8 +9103,10 @@ let check_if_list_is_defined () =
     | WOperation (l, ShiftRight, [e1; e2], t) ->
       evs state [e1; e2] $. fun state [v1; v2] ->
       check_shift_amount ass_term l t v2;
+      (* In Rust, `>>` on a signed integer is an arithmetic shift; shiftright_symbol models
+         exactly that, so the C check below does not apply. *)
       begin match language, t, ass_term with
-        CLang, Int (Signed, _), Some assert_term ->
+        CLang, Int (Signed, _), Some assert_term when not is_rust ->
         begin match e1 with
           Upcast (_, Int (Unsigned, _), _) -> ()
         | _ ->

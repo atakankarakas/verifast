@@ -770,6 +770,7 @@ use rustc_span::RemapPathScopeComponents;
                 );
                 trait_impl_cpn.set_is_unsafe(trait_impl.is_unsafe);
                 trait_impl_cpn.set_is_negative(trait_impl.is_negative);
+                trait_impl_cpn.set_is_from_expansion(trait_impl.span.from_expansion());
                 trait_impl_cpn.fill_generics(
                     &self.tcx.generics_of(trait_impl.def_id).own_params,
                     |generic_param_cpn, generic_param| {
@@ -985,6 +986,7 @@ use rustc_span::RemapPathScopeComponents;
             // Encode traits (consumes annotations)
             self.encode_traits(&mut req_adt_defs, vf_mir_cpn.reborrow());
 
+            let mut expansion_spans = Vec::new();
             vf_mir_cpn.fill_bodies(&self.bodies, |mut body_cpn, (body, span)| {
                 Self::encode_span_data(
                     self.tcx,
@@ -992,17 +994,24 @@ use rustc_span::RemapPathScopeComponents;
                     body_cpn.reborrow().init_fn_sig_span(),
                 );
                 let body_span = body.span.data();
-                let mut annots = self
-                    .annots
-                    .extract_if(|annot| {
-                        body_span.contains(
-                            annot
-                                .span()
-                                .expect("Dummy annot found during serialization")
-                                .data(),
-                        )
-                    })
-                    .collect::<LinkedList<_>>();
+                let in_body = |annot: &Box<GhostRange>| {
+                    body_span.contains(
+                        annot
+                            .span()
+                            .expect("Dummy annot found during serialization")
+                            .data(),
+                    )
+                };
+                // All expansions of a macro share the annotations written in the macro
+                // body, so each such body gets its own copy. They are removed once all
+                // bodies are encoded.
+                let mut annots = if body.span.from_expansion() {
+                    let shared = self.annots.iter().filter(|annot| in_body(annot)).cloned().collect::<LinkedList<_>>();
+                    expansion_spans.push(body_span);
+                    shared
+                } else {
+                    self.annots.extract_if(|annot| in_body(annot)).collect::<LinkedList<_>>()
+                };
                 let mut_annots = annots.extract_if(|annot| {
                     annot.kind == GhostRangeKind::Mut
                 }).map(|annot| {
@@ -1013,6 +1022,12 @@ use rustc_span::RemapPathScopeComponents;
                 Self::encode_body(&mut enc_ctx, body_cpn);
                 req_adt_defs.extend(enc_ctx.get_req_adts());
             });
+            for span in expansion_spans {
+                let _ = self
+                    .annots
+                    .extract_if(|annot| span.contains(annot.span().expect("Dummy annot").data()))
+                    .count();
+            }
 
             // Encode directives
             vf_mir_cpn.fill_directives(&self.directives, |directive_cpn, directive| {
@@ -1153,6 +1168,7 @@ use rustc_span::RemapPathScopeComponents;
             });
             adt_def_cpn.set_implements_drop(adt_def.has_dtor(tcx));
             adt_def_cpn.set_is_repr_c(adt_def.repr().c());
+            adt_def_cpn.set_is_from_expansion(tcx.def_span(adt_def.did()).from_expansion());
         }
 
         fn encode_adt_kind(adt_kind: ty::AdtKind, mut adt_kind_cpn: adt_kind_cpn::Builder<'_>) {
@@ -2469,7 +2485,9 @@ use rustc_span::RemapPathScopeComponents;
                 }
                 mir::AggregateKind::Coroutine(_def_id, _substs) => agg_kind_cpn.set_coroutine(()),
                 mir::AggregateKind::CoroutineClosure(_def_id, _substs) => agg_kind_cpn.set_coroutine_closure(()),
-                mir::AggregateKind::RawPtr(_ty, _mutability) => agg_kind_cpn.set_raw_ptr(()),
+                mir::AggregateKind::RawPtr(pointee_ty, _mutability) => {
+                    Self::encode_ty(enc_ctx.tcx, enc_ctx, *pointee_ty, agg_kind_cpn.init_raw_ptr());
+                }
             }
         }
 
@@ -2503,6 +2521,11 @@ use rustc_span::RemapPathScopeComponents;
                 mir::BinOp::AddWithOverflow => bin_op_cpn.set_add_with_overflow(()),
                 mir::BinOp::SubWithOverflow => bin_op_cpn.set_sub_with_overflow(()),
                 mir::BinOp::MulWithOverflow => bin_op_cpn.set_mul_with_overflow(()),
+                mir::BinOp::AddUnchecked => bin_op_cpn.set_add_unchecked(()),
+                mir::BinOp::SubUnchecked => bin_op_cpn.set_sub_unchecked(()),
+                mir::BinOp::MulUnchecked => bin_op_cpn.set_mul_unchecked(()),
+                mir::BinOp::ShlUnchecked => bin_op_cpn.set_shl_unchecked(()),
+                mir::BinOp::ShrUnchecked => bin_op_cpn.set_shr_unchecked(()),
                 _ => todo!(),
             }
         }

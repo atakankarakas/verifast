@@ -119,6 +119,7 @@ and ty =
 | Closure of string * gen_arg list
 | Never
 | Tuple of ty list
+| Alias of Vf_mir_decoder.alias_ty_kind * string * gen_arg list
 | Param of string
 | Str
 | Array of ty * const_expr
@@ -164,6 +165,7 @@ let rec string_of_ty = function
 | Closure (id, args) -> Printf.sprintf "Closure %s %s" id (String.concat "; " (List.map string_of_gen_arg args))
 | Never -> "Never"
 | Tuple tys -> Printf.sprintf "Tuple [%s]" (String.concat "; " (List.map string_of_ty tys))
+| Alias (_, def_id, args) -> Printf.sprintf "Alias %s [%s]" def_id (String.concat "; " (List.map string_of_gen_arg args))
 | Param param -> Printf.sprintf "Param %s" param
 | Str -> "Str"
 | Array (ty, size) -> Printf.sprintf "Array %s %s" (string_of_ty ty) (string_of_const_expr size)
@@ -271,7 +273,7 @@ let rec decode_ty (genv: generic_env) (ty_cpn: Vf_mir_decoder.ty) =
   | CoroutineWitness -> failwith "TODO: CoroutineWitness"
   | Never -> Never
   | Tuple tys -> Tuple (List.map (decode_ty genv) tys)
-  | Alias _ -> failwith "TODO: Alias"
+  | Alias alias_ty_cpn -> Alias (alias_ty_cpn.kind, alias_ty_cpn.def_id, List.map (decode_gen_arg genv) alias_ty_cpn.args)
   | Param param -> (try List.assoc param genv.types with Not_found -> failwith ("No such type parameter: " ^ param))
   | Bound -> failwith "TODO: Bound"
   | Placeholder -> failwith "TODO: Placeholder"
@@ -327,6 +329,7 @@ type term =
 | FieldTerm of term * int
 | UnevaluatedConstTerm of string * gen_arg list
 | RepeatTerm of term * const_expr
+| TyConstTerm of const_expr
 
 let rec string_of_term = function
   Symbol id -> Printf.sprintf "Symbol %d" id
@@ -342,6 +345,7 @@ let rec string_of_term = function
 | FieldTerm (term, i) -> Printf.sprintf "FieldTerm %s %d" (string_of_term term) i
 | UnevaluatedConstTerm (def, args) -> Printf.sprintf "UnevaluatedConstTerm %s::<%s>" def (String.concat ", " (List.map string_of_gen_arg args))
 | RepeatTerm (term, count) -> Printf.sprintf "RepeatTerm %s %s" (string_of_term term) (string_of_const_expr count)
+| TyConstTerm c -> Printf.sprintf "TyConstTerm %s" (string_of_const_expr c)
 and string_of_terms ts =
   Printf.sprintf "[%s]" (String.concat "; " (List.map string_of_term ts))
 
@@ -362,9 +366,7 @@ let string_of_local_var_state = function
 
 let eval_mir_const genv mir_const_cpn =
   match mir_const_cpn with
-    Ty { const = { kind = Value { ty; val_tree = Leaf scalar_int_cpn } }; _ } ->
-    ScalarInt (decode_scalar_int (decode_ty genv ty) scalar_int_cpn)
-  | Ty mir_ty_const_cpn -> failwith "Using typesystem constant expressions as MIR constant operands is not yet supported"
+    Ty mir_ty_const_cpn -> TyConstTerm (decode_const_expr genv mir_ty_const_cpn.const)
   | Val mir_val_const_cpn ->
     let ty = decode_ty genv mir_val_const_cpn.ty in
     let mir_const_value_cpn = mir_val_const_cpn.const_value in
@@ -2077,7 +2079,7 @@ let check_aggregate_kind_refines_aggregate_kind genv0 (aggregate_kind0: aggregat
   | Closure _, Closure _ -> failwith "Aggregate::Closure not supported"
   | Coroutine, Coroutine -> failwith "Aggregate::Coroutine not supported"
   | CoroutineClosure, CoroutineClosure -> failwith "Aggregate::CoroutineClosure not supported"
-  | RawPtr, RawPtr -> failwith "Aggregate::RawPtr not supported"
+  | RawPtr _, RawPtr _ -> failwith "Aggregate::RawPtr not supported"
   | _ -> failwith "Aggregate kinds do not match"
       
 let check_aggregate_refines_aggregate genv0 env0 span0 caller0 aggregate0 genv1 env1 span1 caller1 aggregate1 =
@@ -2352,7 +2354,7 @@ let check_body_refines_body bodies0 bodies1 def_path body0 body1 =
       | _ -> failwith (Printf.sprintf "The two functions have different kinds of generic parameters: %s and %s" (String.concat ", " (List.map fst generics0)) (String.concat ", " (List.map fst generics1)))
     in
     let {lifetimes=lifetimes0}, {lifetimes=lifetimes1} = iter [] [] [] [] [] [] lft_params0 lft_params1 in
-    iter lifetimes0 lifetimes1 [] [] [] [] generics0 generics1
+    iter lifetimes0 lifetimes1 [("Self", Param "Self")] [("Self", Param "Self")] [] [] generics0 generics1
   in
   let clauses0 = body0.clauses in
   let clauses1 = body1.clauses in
@@ -2374,7 +2376,7 @@ let check_body_refines_body bodies0 bodies1 def_path body0 body1 =
   if List.length type_outlives_clauses0 <> List.length type_outlives_clauses1 then
     failwith "The two functions have a different number of type outlives clauses";
   List.iter2 (fun clause0 clause1 -> check_clause_refines_clause root_genv0 clause0 root_genv1 clause1) type_outlives_clauses0 type_outlives_clauses1;
-  if clauses0 <> [] || clauses1 <> [] then failwith "Clause kind not supported";
+  if List.length clauses0 <> List.length clauses1 then failwith "The two functions have a different number of ignored clauses";
   let inputs0 = body0.inputs in
   let inputs1 = body1.inputs in
   let inputs0 = List.map (decode_ty root_genv0) inputs0 in
@@ -2699,7 +2701,14 @@ let check_body_refines_body bodies0 bodies1 def_path body0 body1 =
               let v = fresh_symbol () in
               cont env0 (v::opnds0) env1 (v::opnds1)
             end
-        | RawPtr raw_ptr_data_cpn0, RawPtr raw_ptr_data_cpn1 -> error "RawPtr: not yet supported"
+        | RawPtr raw_ptr0, RawPtr raw_ptr1 ->
+            if raw_ptr0.mutability <> raw_ptr1.mutability then error "RawPtr: The mutabilities do not match";
+            begin match check_place_refines_place env0 caller0 raw_ptr0.place env1 caller1 raw_ptr1.place with
+              (Local x0, Local x1) | (LocalProjection x0, LocalProjection x1) -> local_address_taken x0 x1
+            | Nonlocal, Nonlocal ->
+              let v = fresh_symbol () in
+              cont env0 (v::opnds0) env1 (v::opnds1)
+            end
         | Cast ty0, Cast ty1 ->
             let v, opnds0, opnds1 = consume_operand opnds0 opnds1 in
             if decode_ty i_bb0#genv ty0 <> decode_ty i_bb1#genv ty1 then
