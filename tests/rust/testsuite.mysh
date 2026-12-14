@@ -45,6 +45,7 @@ cd purely_unsafe
   verifast -ignore_unwind_paths place_index.rs
   verifast -ignore_unwind_paths const_ref_reborrow_and_inferred_lft.rs
   verifast -allow_should_fail -allow_dead_code field_ptr_provenance_soundness.rs
+  verifast array_to_slice.rs
   verifast -allow_assume std_thread.rs
   verifast -allow_should_fail -allow_dead_code nonmut_let_immut.rs
   verifast struct_exprs.rs
