@@ -343,6 +343,7 @@ struct TraitImplInfo {
     is_unsafe: bool,
     is_negative: bool,
     of_trait: rustc_hir::def_id::DefId,
+    /// The self type's struct, or `None` if the self type is a primitive type.
     self_ty: Option<rustc_hir::def_id::DefId>,
     items: Vec<TraitImplItemInfo>,
 }
@@ -375,24 +376,26 @@ impl<'tcx> rustc_hir::intravisit::Visitor<'tcx> for HirVisitor<'tcx> {
             }
             // We cannot send DefId of a struct to optimize_mir query
             rustc_hir::ItemKind::Struct(..) => self.structs.push(item.owner_id.def_id),
-            rustc_hir::ItemKind::Impl(impl_) => {
+            // `hir_visit_all_item_likes_in_crate` visits an item inside a module both directly and, through
+            // `walk_item` on the module, as a nested item; record each trait impl once.
+            rustc_hir::ItemKind::Impl(impl_)
+                if !self.trait_impls.iter().any(|info| info.def_id == item.owner_id.def_id) =>
+            {
                 if let Some(trait_impl_header) = &impl_.of_trait {
                     if let Some(of_trait) = trait_impl_header.trait_ref.trait_def_id() {
                         let self_ty_opt = match impl_.self_ty.kind {
                             rustc_hir::TyKind::Path(rustc_hir::QPath::Resolved(
                                 None,
                                 self_ty_path,
-                            )) => {
-                                if let rustc_hir::def::Res::Def(
-                                    rustc_hir::def::DefKind::Struct,
-                                    self_ty,
-                                ) = self_ty_path.res
-                                {
+                            )) => match self_ty_path.res {
+                                rustc_hir::def::Res::Def(rustc_hir::def::DefKind::Struct, self_ty) => {
                                     Some(Some(self_ty))
-                                } else {
-                                    None
                                 }
-                            }
+                                // A primitive self type (e.g. `impl Trait for u8`) has no definition; the translator
+                                // takes it from the impl's trait reference.
+                                rustc_hir::def::Res::PrimTy(_) => Some(None),
+                                _ => None,
+                            },
                             rustc_hir::TyKind::Ref(..) => Some(None),
                             _ => None,
                         };
