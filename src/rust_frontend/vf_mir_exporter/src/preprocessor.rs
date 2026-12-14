@@ -86,6 +86,7 @@ impl GhostRange {
     }
     pub fn set_span(&mut self, source_file_start_pos: rustc_span::BytePos) {
         use rustc_span::{BytePos, Span, SyntaxContext};
+        self.end_of_preceding_token.byte_pos += source_file_start_pos.0;
         self.span = if self.is_dummy() {
             None
         } else {
@@ -461,9 +462,18 @@ pub fn preprocess(
                                         ghost_range.in_fn_body = fn_body_brace_depth != -1 && !next_block_is_fn_body;
                                         ghost_range.start = cs.pos;
                                         if ghost_range.in_fn_body {
+                                            // A ghost range right after a closure's parameter list or after the `const` of an
+                                            // inline const block is the specification of that closure or block, not a ghost
+                                            // command.
+                                            let trimmed_out = output.trim_end();
+                                            let ends_with_const = trimmed_out.ends_with("const")
+                                                && trimmed_out[..trimmed_out.len() - 5]
+                                                    .chars()
+                                                    .last()
+                                                    .map_or(true, |c| !(c.is_ascii_alphanumeric() || c == '_'));
                                             is_ghost_cmd = match cs.peek() {
                                                 Some(':'|'~') => false,
-                                                _ => true,
+                                                _ => !trimmed_out.ends_with('|') && !ends_with_const,
                                             };
                                             if is_ghost_cmd {
                                                 if !read_only {
