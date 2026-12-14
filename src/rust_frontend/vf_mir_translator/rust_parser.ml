@@ -556,11 +556,12 @@ let rec parse_pure_spec_clause = function%parser
 | [ (l, Kwd "safety_proof"); (_, Kwd "{"); parse_stmts as ss; (l', Kwd "}") ] ->
   PrototypeImplementationProofClause (l, ss, l')
 and parse_spec_clause = function%parser
-  [ [%let c = peek_in_ghost_range @@ function%parser
-    [ parse_pure_spec_clause as c; (_, Kwd "@*/") ] -> c ] ] -> c
-| [ parse_pure_spec_clause as c ] -> c
+  [ [%let cs = peek_in_ghost_range @@ function%parser
+    [ parse_pure_spec_clause as c; [%let cs = rep parse_pure_spec_clause]; (_, Kwd "@*/") ] -> c::cs ] ] -> cs
+| [ parse_pure_spec_clause as c ] -> [c]
 and parse_spec_clauses l k = function%parser
-  [ [%let cs = rep parse_spec_clause ] ] ->
+  [ [%let css = rep parse_spec_clause ] ] ->
+  let cs = List.flatten css in
   let nonghost_callers_only, cs =
     match cs with
       NonghostCallersOnlyClause::cs -> true, cs

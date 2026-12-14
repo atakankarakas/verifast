@@ -418,7 +418,11 @@ struct Clause {
         projectionTerm @0: AliasTerm;
         term @1: Term; # G
     }
-    struct TypeOutlives { # T: 'a
+    struct ConstArgHasType { # const parameter C has type T
+        const @0: TyConst;
+        ty @1: Ty;
+    }
+    struct TypeOutlives { # T : 'a
         ty @0: Ty;
         region @1: Region;
     }
@@ -428,6 +432,7 @@ struct Clause {
         projection @3: Projection;
         typeOutlives @4: TypeOutlives;
         ignored @1: Void; # A clause that we are ignoring for now
+        constArgHasType @5: ConstArgHasType;
     }
 }
 
@@ -655,6 +660,11 @@ struct Rvalue {
                 addWithOverflow @17: Void;
                 subWithOverflow @18: Void;
                 mulWithOverflow @19: Void;
+                addUnchecked @20: Void;
+                subUnchecked @21: Void;
+                mulUnchecked @22: Void;
+                shlUnchecked @23: Void;
+                shrUnchecked @24: Void;
             }
         }
         operator @0: BinOp;
@@ -902,6 +912,9 @@ struct Trait {
     requiredFns @1: IndList(RequiredFn);
     isUnsafe @2: Bool;
     isExported @3: Bool; # Whether other crates can name the trait
+    # Associated types with a Sized bound and no generics of their own.
+    # Empty if the trait has generic parameters other than Self.
+    sizedAssocTypes @4: List(Text);
 }
 
 struct TyAlias {

@@ -1077,6 +1077,8 @@ module VerifyProgram(VerifyProgramArgs: VERIFY_PROGRAM_ARGS) = struct
           match t with
             StaticArrayType (elemTp, elemCount) when dialect <> Some Rust || !address_taken ->
             produce_object t
+          | StaticArrayType (elemTp, elemCount) when !address_taken ->
+            produce_object (RefType t)
           | StructType (sn, targs) when
               !address_taken ||
               language = CLang && dialect = Some Cxx ||
