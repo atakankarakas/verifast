@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # rfix: the combos with three fixes for interactions between our open upstream PRs (fork commit "Fix three
 # interactions between our open upstream PRs"):
-#   A. scratch-842-ours-combo-fix (cd17aac9 = cddbc3be + fixes): #842 9f6ba4c verify.sh + negatives, Rust suite, root suite
-#   B. scratch-840-ours-combo-fix (d6c6b258 = 595dd0fd + fixes): #840 e194a6db verify.sh + negatives, Rust suite
+#   A. scratch-842-ours-combo-fix (30ad4955 = cddbc3be + fixes): #842 9f6ba4c verify.sh + negatives, Rust suite, root suite
+#   B. scratch-840-ours-combo-fix (b669f6e0 = 595dd0fd + fixes): #840 e194a6db verify.sh + negatives, Rust suite
 # Each combo's bin/rust (prelude) is copied into its toolchain. Setup (toolchain, stock 26.10, vfdeps, decoder) comes from
 # #840's own build.sh, as in r840u.sh.
 set -uo pipefail
@@ -71,7 +71,7 @@ suite() { # tag dir U
 R842=/content/r842; D842="$R842/verifast-proofs/alloc/collections/btree/node.rs"
 step "checkout #842 9f6ba4c"; checkout "$R842" 9f6ba4cabb45b100f7e4b1d2654fba14aaae8aa7 verifast-proofs library/alloc/src
 UA=/content/vfUfixA; TA=/content/comboFixA
-if build_combo scratch-842-ours-combo-fix cd17aac9 "$TA" "$UA"; then
+if build_combo scratch-842-ours-combo-fix 30ad4955 "$TA" "$UA"; then
   ( cd "$D842/verifast-patches" && cat 01-verifast-frontend-and-core.patch 02-mir-exporter-place-index-and-drop.patch \
       03-refinement-checker-inlining.patch | sha256sum | awk '{print $1}' ) > "$UA/.patch-sha256"
   run_pr 842 "$D842" "$UA"
@@ -81,7 +81,7 @@ fi
 
 # B. #840
 UB=/content/vfUfixB; TB=/content/comboFixB
-if build_combo scratch-840-ours-combo-fix d6c6b258 "$TB" "$UB"; then
+if build_combo scratch-840-ours-combo-fix b669f6e0 "$TB" "$UB"; then
   ( cd "$D840/verifast-patches" && cat 01-verifast-frontend-and-core.patch 02-refinement-checker-upstream-fixes.patch \
       03-rust-slice-ref-param-validity.patch 04-rust-bool-bitwise-ops.patch 05-rust-trait-impl-specs.patch \
       | sha256sum | awk '{print $1}' ) > "$UB/.patch-sha256"
